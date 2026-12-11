@@ -1,4 +1,4 @@
--- BLACKGLASS v2.1 | Low-Overhead Pure Client Executor Script
+-- BLACKGLASS v2.5 | Major GUI Upgrade + Working ESP + 500 Speed Cap
 -- Safe to re-execute: cleans up any prior BLACKGLASS instance before mounting.
 
 local getGlobalEnv = (type(getgenv) == "function") and getgenv or function()
@@ -18,6 +18,7 @@ local Lighting = game:GetService("Lighting")
 local CollectionService = game:GetService("CollectionService")
 local CoreGui = game:GetService("CoreGui")
 local HttpService = game:GetService("HttpService")
+local TweenService = game:GetService("TweenService")
 
 local player = Players.LocalPlayer
 if not player then
@@ -44,42 +45,59 @@ local function randomTag()
 	return "UI_" .. string.sub(HttpService:GenerateGUID(false), 1, 8)
 end
 
+local function tweenProp(inst, goals, time, style, dir)
+	if not inst or not inst.Parent then
+		return
+	end
+	local info = TweenInfo.new(
+		time or 0.15,
+		style or Enum.EasingStyle.Quad,
+		dir or Enum.EasingDirection.Out
+	)
+	local tw = TweenService:Create(inst, info, goals)
+	tw:Play()
+	return tw
+end
+
 local ACCENT_PRESETS = {
 	Cobalt = {
 		Primary = Color3.fromRGB(59, 130, 246),
-		Hover = Color3.fromRGB(37, 99, 235),
+		Secondary = Color3.fromRGB(99, 102, 241),
 		Soft = Color3.fromRGB(23, 42, 84),
 		Text = Color3.fromRGB(147, 197, 253),
 	},
 	Crimson = {
 		Primary = Color3.fromRGB(225, 29, 72),
-		Hover = Color3.fromRGB(190, 18, 60),
+		Secondary = Color3.fromRGB(249, 115, 22),
 		Soft = Color3.fromRGB(88, 20, 44),
 		Text = Color3.fromRGB(253, 164, 175),
 	},
 	Emerald = {
 		Primary = Color3.fromRGB(16, 185, 129),
-		Hover = Color3.fromRGB(5, 150, 105),
+		Secondary = Color3.fromRGB(6, 182, 212),
 		Soft = Color3.fromRGB(14, 62, 48),
 		Text = Color3.fromRGB(110, 231, 183),
 	},
 	Amethyst = {
 		Primary = Color3.fromRGB(139, 92, 246),
-		Hover = Color3.fromRGB(124, 58, 237),
+		Secondary = Color3.fromRGB(236, 72, 153),
 		Soft = Color3.fromRGB(49, 28, 92),
 		Text = Color3.fromRGB(196, 181, 253),
 	},
 }
 
+local MAX_SPEED_CAP = 500
+
 local config = {
-	WalkSpeed = 32,
-	JumpPower = 60,
+	WalkSpeed = 64,
+	ShiftBoostSpeed = 140,
+	JumpPower = 75,
 	OrbitRadius = 12,
 	OrbitSpeed = 4.5,
 	OrbitHeight = 2,
-	VehicleMultiplier = 1.5,
-	FlySpeed = 55,
-	VehicleFlySpeed = 85,
+	VehicleMultiplier = 2.0,
+	FlySpeed = 80,
+	VehicleFlySpeed = 120,
 	FieldOfView = 80,
 	AimbotFOV = 140,
 	AimbotSmoothness = 0.25,
@@ -95,6 +113,8 @@ local DEFAULT_JUMP_HEIGHT = 7.2
 
 local state = {
 	walkSpeed = false,
+	infiniteSpeed = false,
+	shiftBoost = false,
 	customJumpPower = false,
 	infiniteJump = false,
 	noclip = false,
@@ -114,7 +134,6 @@ local state = {
 	silentAim = false,
 	rapidFire = false,
 	spectating = false,
-	-- Anti-cheat / Adonis mitigation toggles
 	acPropertySpoof = false,
 	acBlockKick = true,
 	acFilterRemotes = false,
@@ -137,12 +156,14 @@ local initialCamera = workspace.CurrentCamera
 local oldFOV = initialCamera and initialCamera.FieldOfView or 70
 
 local cleanedUp = false
-local gui
-local fovCircleFrame, fovStroke, fovDragHandle
+local gui, espFolder
+local fovCircleFrame, fovStroke, fovCenterDot, fovDragHandle
 local fovCustomPos = nil
-local main, mainStroke, titleLabel, statusLabel, bypassBadgeLabel, uiScale
+local main, mainStroke, bodyRow, searchBox, titleLabel, statusLabel, activeChipLabel, speedChipLabel, bypassBadgeLabel, uiScale
 local navButtons = {}
 local activePage = "Movement"
+local searchQuery = ""
+local minimized = false
 local flyAttachment, flyVelocity
 local orbitAttachment, orbitVelocity
 local orbitAngle = 0
@@ -150,16 +171,19 @@ local vehicleAttachment, vehicleVelocity
 local lastRapidFireTick = 0
 local lastFovCheckTick = 0
 local lastStatusTick = 0
+local lastEspTextTick = 0
 local fovHasTarget = false
+local wasShiftBoosting = false
 local seatBaseMaxSpeed = {}
 local cachedCharParts = {}
 local savedPartCollide = {}
 local toggleUpdaters = {}
-local espHighlights = {}
+local espEntries = {} -- [model] = { highlight = Highlight, billboard = BillboardGui, label = TextLabel, color = Color3 }
 local connections = {}
 local cleanupAll
+local resetAllFeatures
+local renderPage
 
--- Direct instance caches for O(1) hook checks (no IsA / IsDescendantOf in hot path)
 local activeHumanoid = nil
 local activeCamera = initialCamera
 local activeMouse = player:GetMouse()
@@ -180,6 +204,16 @@ local function refreshToggle(key)
 	if fn then
 		fn()
 	end
+end
+
+local function countActiveFeatures()
+	local n = 0
+	for k, v in pairs(state) do
+		if v == true and not string.match(k, "^ac") and k ~= "teamCheck" and k ~= "includeTestNPCs" and k ~= "dragFOVCircle" then
+			n += 1
+		end
+	end
+	return n
 end
 
 local function character()
@@ -216,7 +250,45 @@ local function equippedTool()
 			return child
 		end
 	end
+	local backpack = player:FindFirstChildOfClass("Backpack")
+	if backpack then
+		for _, child in ipairs(backpack:GetChildren()) do
+			if child:IsA("Tool") then
+				return child
+			end
+		end
+	end
 	return nil
+end
+
+local function getTargetWalkSpeed()
+	local shiftDown = state.shiftBoost
+		and not UserInputService:GetFocusedTextBox()
+		and (UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) or UserInputService:IsKeyDown(Enum.KeyCode.RightShift))
+
+	if shiftDown then
+		wasShiftBoosting = true
+		return math.clamp(config.ShiftBoostSpeed, 16, MAX_SPEED_CAP)
+	end
+
+	wasShiftBoosting = false
+	if state.walkSpeed or state.infiniteSpeed then
+		return math.clamp(config.WalkSpeed, 16, MAX_SPEED_CAP)
+	end
+
+	return nil
+end
+
+local function enforceWalkSpeed(hum)
+	if not hum or not hum.Parent then
+		return
+	end
+	local desired = getTargetWalkSpeed()
+	if desired ~= nil and hum.WalkSpeed ~= desired then
+		pcall(function()
+			hum.WalkSpeed = desired
+		end)
+	end
 end
 
 local function isEnemyPlayer(otherPlayer)
@@ -615,35 +687,116 @@ local function applyJumpPower(hum)
 		if hum.UseJumpPower then
 			hum.JumpPower = state.customJumpPower and config.JumpPower or DEFAULT_JUMP_POWER
 		else
-			hum.JumpHeight = state.customJumpPower and math.clamp(config.JumpPower * 0.144, 4, 30) or DEFAULT_JUMP_HEIGHT
+			hum.JumpHeight = state.customJumpPower and math.clamp(config.JumpPower * 0.144, 4, 80) or DEFAULT_JUMP_HEIGHT
 		end
 	end)
 end
 
+-- Working ESP System (Highlight + Overhead Tag with HP & Distance)
 local function removeESP(model)
-	local highlight = espHighlights[model]
-	if highlight then
-		pcall(function()
-			highlight:Destroy()
-		end)
+	local entry = espEntries[model]
+	if entry then
+		if entry.highlight then
+			pcall(function()
+				entry.highlight:Destroy()
+			end)
+		end
+		if entry.billboard then
+			pcall(function()
+				entry.billboard:Destroy()
+			end)
+		end
 	end
-	espHighlights[model] = nil
+	espEntries[model] = nil
 end
 
-local function ensureHighlight(model, fillColor)
-	if not model or not model.Parent or model == character() or espHighlights[model] then
+local function getEspAdornee(model)
+	if not model or not model.Parent then
+		return nil
+	end
+	return model:FindFirstChild("Head")
+		or model:FindFirstChild("HumanoidRootPart")
+		or model:FindFirstChild("UpperTorso")
+		or model:FindFirstChild("Torso")
+		or model.PrimaryPart
+end
+
+local function ensureEspEntry(model, displayName, fillColor)
+	if not model or not model.Parent or model == character() or not espFolder then
 		return
 	end
-	local highlight = Instance.new("Highlight")
-	highlight.Name = randomTag()
-	highlight.FillColor = fillColor
-	highlight.OutlineColor = Color3.fromRGB(226, 232, 240)
-	highlight.FillTransparency = 0.55
-	highlight.OutlineTransparency = 0.15
-	highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-	highlight.Adornee = model
-	highlight.Parent = gui
-	espHighlights[model] = highlight
+	local adornee = getEspAdornee(model)
+	if not adornee then
+		return
+	end
+
+	local entry = espEntries[model]
+	if not entry then
+		local highlight = Instance.new("Highlight")
+		highlight.Name = randomTag()
+		highlight.FillColor = fillColor
+		highlight.OutlineColor = Color3.fromRGB(241, 245, 249)
+		highlight.FillTransparency = 0.52
+		highlight.OutlineTransparency = 0.12
+		highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+		highlight.Adornee = model
+		highlight.Parent = espFolder
+
+		local billboard = Instance.new("BillboardGui")
+		billboard.Name = randomTag()
+		billboard.Adornee = adornee
+		billboard.Size = UDim2.fromOffset(140, 26)
+		billboard.StudsOffset = Vector3.new(0, 2.4, 0)
+		billboard.AlwaysOnTop = true
+		billboard.MaxDistance = 1200
+		billboard.Parent = espFolder
+
+		local tagLabel = Instance.new("TextLabel")
+		tagLabel.Size = UDim2.fromScale(1, 1)
+		tagLabel.BackgroundColor3 = Color3.fromRGB(10, 13, 20)
+		tagLabel.BackgroundTransparency = 0.35
+		tagLabel.TextColor3 = fillColor
+		tagLabel.TextSize = 11
+		tagLabel.Font = Enum.Font.GothamBold
+		tagLabel.Text = displayName
+		tagLabel.Parent = billboard
+
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 4)
+		corner.Parent = tagLabel
+
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = fillColor
+		stroke.Thickness = 1
+		stroke.Transparency = 0.35
+		stroke.Parent = tagLabel
+
+		entry = {
+			highlight = highlight,
+			billboard = billboard,
+			label = tagLabel,
+			displayName = displayName,
+			color = fillColor,
+		}
+		espEntries[model] = entry
+	else
+		entry.displayName = displayName
+		entry.color = fillColor
+		if entry.highlight and entry.highlight.Parent then
+			entry.highlight.FillColor = fillColor
+			entry.highlight.Adornee = model
+		end
+		if entry.billboard and entry.billboard.Parent then
+			entry.billboard.Adornee = adornee
+		end
+		if entry.label and entry.label.Parent then
+			entry.label.TextColor3 = fillColor
+			local stroke = entry.label:FindFirstChildOfClass("UIStroke")
+			if stroke then
+				stroke.Color = fillColor
+			end
+		end
+	end
 end
 
 local function updateESP()
@@ -655,35 +808,68 @@ local function updateESP()
 	if state.playerESP then
 		for _, other in ipairs(Players:GetPlayers()) do
 			if other ~= player and other.Character then
-				validTargets[other.Character] = isEnemyPlayer(other)
-					and Color3.fromRGB(225, 29, 72)
-					or Color3.fromRGB(16, 185, 129)
+				local hum = other.Character:FindFirstChildOfClass("Humanoid")
+				if not hum or hum.Health > 0 then
+					validTargets[other.Character] = {
+						name = other.DisplayName or other.Name,
+						color = isEnemyPlayer(other)
+							and Color3.fromRGB(244, 63, 94)
+							or Color3.fromRGB(16, 185, 129),
+					}
+				end
 			end
 		end
 	end
 	if state.npcESP then
-		for _, model in ipairs(CollectionService:GetTagged("TestNPC")) do
-			if model:IsA("Model") and model ~= character() and not validTargets[model] then
-				validTargets[model] = accent().Primary
+		for _, tagged in ipairs(CollectionService:GetTagged("TestNPC")) do
+			if tagged:IsA("Model") and tagged ~= character() and not validTargets[tagged] then
+				local hum = tagged:FindFirstChildOfClass("Humanoid")
+				if not hum or hum.Health > 0 then
+					validTargets[tagged] = {
+						name = tagged.Name or "TestNPC",
+						color = accent().Text,
+					}
+				end
 			end
 		end
 	end
 
-	for model, highlight in pairs(espHighlights) do
-		local color = validTargets[model]
-		if not color or not model.Parent or not highlight or not highlight.Parent then
+	for model in pairs(espEntries) do
+		local infoData = validTargets[model]
+		if not infoData or not model.Parent then
 			removeESP(model)
-		else
-			highlight.FillColor = color
 		end
 	end
 
-	for model, color in pairs(validTargets) do
-		ensureHighlight(model, color)
+	for model, infoData in pairs(validTargets) do
+		ensureEspEntry(model, infoData.name, infoData.color)
 	end
 end
 
--- Non-blocking, chunked GC scan (prevents game freeze)
+local function refreshEspLabels(now)
+	if now - lastEspTextTick < 0.12 then
+		return
+	end
+	lastEspTextTick = now
+	local myRoot = rootPart()
+	for model, entry in pairs(espEntries) do
+		if not model or not model.Parent or not entry.label or not entry.label.Parent then
+			removeESP(model)
+		else
+			local hum = model:FindFirstChildOfClass("Humanoid")
+			local hpPct = (hum and hum.MaxHealth > 0) and math.clamp(math.floor((hum.Health / hum.MaxHealth) * 100 + 0.5), 0, 100) or 100
+			local adornee = getEspAdornee(model)
+			local distText = ""
+			if myRoot and adornee then
+				local studs = math.floor((adornee.Position - myRoot.Position).Magnitude + 0.5)
+				distText = string.format(" [%dm]", studs)
+			end
+			entry.label.Text = string.format("%s | %d%%%s", entry.displayName, hpPct, distText)
+		end
+	end
+end
+
+-- Non-blocking, chunked GC scan
 local gcScanRunning = false
 local function scanAndNeutralizeAdonisAsync(onComplete)
 	if gcScanRunning then
@@ -726,7 +912,6 @@ local function scanAndNeutralizeAdonisAsync(onComplete)
 						end
 					end
 				end
-				-- Yield every 450 functions so the frame budget stays under 2ms
 				if i % 450 == 0 then
 					task.wait()
 				end
@@ -740,7 +925,6 @@ local function scanAndNeutralizeAdonisAsync(onComplete)
 	end)
 end
 
--- Suspicious remote payload classifier
 local SUSPICIOUS_REMOTE_TOKENS = {
 	"adonis",
 	"anticheat",
@@ -774,7 +958,7 @@ local function isSuspiciousRemoteCall(remote, args)
 	return false
 end
 
--- Ultra-lightweight Metamethod Hooks (O(1) fast-exit when idle)
+-- Ultra-lightweight Metamethod Hooks
 if hasHookMetamethod then
 	local oldIndex
 	local oldNamecall
@@ -793,10 +977,9 @@ if hasHookMetamethod then
 				return oldIndex(self, key)
 			end
 
-			-- 1. O(1) Direct-reference Property Spoof
 			if state.acPropertySpoof then
 				if self == activeHumanoid then
-					if key == "WalkSpeed" and state.walkSpeed then
+					if key == "WalkSpeed" and (state.walkSpeed or state.infiniteSpeed or state.shiftBoost) then
 						bypassStats.spoofedReads += 1
 						return DEFAULT_WALK_SPEED
 					elseif key == "JumpPower" and state.customJumpPower then
@@ -821,7 +1004,6 @@ if hasHookMetamethod then
 				end
 			end
 
-			-- 2. Silent Aim Mouse redirection (O(1) self == activeMouse check)
 			if state.silentAim and self == activeMouse then
 				if key == "Hit" or key == "hit" then
 					local targetPos = getSilentTargetPos()
@@ -854,13 +1036,11 @@ if hasHookMetamethod then
 
 			local method = getnamecallmethod()
 
-			-- 1. Client Kick Blocker
 			if state.acBlockKick and self == player and (method == "Kick" or method == "kick") then
 				bypassStats.blockedKicks += 1
 				return nil
 			end
 
-			-- 2. Suspicious Anti-Cheat Remote Filter
 			if state.acFilterRemotes and (method == "FireServer" or method == "InvokeServer") then
 				local args = { ... }
 				if isSuspiciousRemoteCall(self, args) then
@@ -872,7 +1052,6 @@ if hasHookMetamethod then
 				end
 			end
 
-			-- 3. Silent Aim Workspace Raycast redirection
 			if state.silentAim and self == workspace then
 				if method == "Raycast" then
 					local targetPos = getSilentTargetPos()
@@ -919,6 +1098,16 @@ local function make(className, properties, parent)
 	return object
 end
 
+local function attachGradient(parent, c1, c2, rotation)
+	return make("UIGradient", {
+		Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, c1),
+			ColorSequenceKeypoint.new(1, c2),
+		}),
+		Rotation = rotation or 0,
+	}, parent)
+end
+
 local function resolveGuiParent()
 	if hasGetHui then
 		local okHui, hui = pcall(gethui)
@@ -961,29 +1150,44 @@ gui = make("ScreenGui", {
 	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 }, guiParent)
 
--- Draggable & Dynamic FOV Circle
+espFolder = make("Folder", {
+	Name = randomTag(),
+}, gui)
+
+-- Draggable & Dynamic FOV Circle with Center Reticle
 fovCircleFrame = make("Frame", {
 	Name = randomTag(),
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.fromScale(0.5, 0.5),
 	Size = UDim2.fromOffset(280, 280),
-	BackgroundTransparency = 1,
+	BackgroundColor3 = accent().Primary,
+	BackgroundTransparency = 0.94,
 	Active = false,
 	Visible = false,
 }, gui)
 make("UICorner", { CornerRadius = UDim.new(1, 0) }, fovCircleFrame)
 fovStroke = make("UIStroke", {
 	Color = accent().Primary,
-	Thickness = 1.6,
-	Transparency = 0.18,
+	Thickness = 1.8,
+	Transparency = 0.15,
 }, fovCircleFrame)
+
+fovCenterDot = make("Frame", {
+	Name = randomTag(),
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.fromScale(0.5, 0.5),
+	Size = UDim2.fromOffset(6, 6),
+	BackgroundColor3 = accent().Text,
+	BorderSizePixel = 0,
+}, fovCircleFrame)
+make("UICorner", { CornerRadius = UDim.new(1, 0) }, fovCenterDot)
 
 fovDragHandle = make("TextButton", {
 	Name = randomTag(),
 	AnchorPoint = Vector2.new(0.5, 0.5),
-	Position = UDim2.new(0.5, 0, 1, 14),
-	Size = UDim2.fromOffset(104, 22),
-	BackgroundColor3 = Color3.fromRGB(14, 18, 27),
+	Position = UDim2.new(0.5, 0, 1, 16),
+	Size = UDim2.fromOffset(112, 24),
+	BackgroundColor3 = Color3.fromRGB(15, 20, 31),
 	Text = "✥ DRAG FOV",
 	TextColor3 = accent().Text,
 	TextSize = 10,
@@ -993,7 +1197,7 @@ fovDragHandle = make("TextButton", {
 	Visible = false,
 }, fovCircleFrame)
 make("UICorner", { CornerRadius = UDim.new(1, 0) }, fovDragHandle)
-make("UIStroke", { Color = accent().Primary, Thickness = 1, Transparency = 0.3 }, fovDragHandle)
+make("UIStroke", { Color = accent().Primary, Thickness = 1.1, Transparency = 0.25 }, fovDragHandle)
 
 local function syncFovDragState()
 	if not fovCircleFrame or not fovDragHandle then
@@ -1003,7 +1207,6 @@ local function syncFovDragState()
 	fovDragHandle.Visible = state.showFOVCircle and state.dragFOVCircle
 end
 
--- Enable dragging the FOV circle
 do
 	local draggingFov = false
 	local fovDragStart
@@ -1047,25 +1250,27 @@ do
 	end))
 end
 
--- Main Window Shell
+-- Main Window Shell (v2.5 Studio Glass)
 main = make("Frame", {
 	Name = randomTag(),
-	Size = UDim2.fromOffset(660, 470),
-	Position = UDim2.new(0.5, -330, 0.5, -235),
-	BackgroundColor3 = Color3.fromRGB(10, 13, 19),
+	Size = UDim2.fromOffset(720, 520),
+	Position = UDim2.new(0.5, -360, 0.5, -260),
+	BackgroundColor3 = Color3.fromRGB(10, 13, 20),
 	BorderSizePixel = 0,
 }, gui)
-make("UICorner", { CornerRadius = UDim.new(0, 8) }, main)
-mainStroke = make("UIStroke", { Color = accent().Primary, Thickness = 1.3, Transparency = 0.3 }, main)
+make("UICorner", { CornerRadius = UDim.new(0, 10) }, main)
+mainStroke = make("UIStroke", { Color = accent().Primary, Thickness = 1.4, Transparency = 0.25 }, main)
+attachGradient(main, Color3.fromRGB(14, 19, 30), Color3.fromRGB(8, 11, 17), 135)
 uiScale = make("UIScale", { Scale = config.MenuScale }, main)
 
 local titleBar = make("Frame", {
 	Name = randomTag(),
-	Size = UDim2.new(1, 0, 0, 48),
-	BackgroundColor3 = Color3.fromRGB(15, 19, 28),
+	Size = UDim2.new(1, 0, 0, 50),
+	BackgroundColor3 = Color3.fromRGB(16, 21, 32),
 	BorderSizePixel = 0,
 }, main)
-make("UICorner", { CornerRadius = UDim.new(0, 8) }, titleBar)
+make("UICorner", { CornerRadius = UDim.new(0, 10) }, titleBar)
+attachGradient(titleBar, Color3.fromRGB(22, 29, 44), Color3.fromRGB(14, 18, 28), 90)
 
 make("Frame", {
 	Size = UDim2.new(1, 0, 0, 1),
@@ -1074,52 +1279,89 @@ make("Frame", {
 	BorderSizePixel = 0,
 }, titleBar)
 
-local accentDot = make("Frame", {
-	Size = UDim2.fromOffset(8, 8),
+local accentBadge = make("Frame", {
+	Size = UDim2.fromOffset(10, 10),
 	Position = UDim2.fromOffset(14, 20),
 	BackgroundColor3 = accent().Primary,
 	BorderSizePixel = 0,
 }, titleBar)
-make("UICorner", { CornerRadius = UDim.new(1, 0) }, accentDot)
+make("UICorner", { CornerRadius = UDim.new(1, 0) }, accentBadge)
 
 titleLabel = make("TextLabel", {
 	BackgroundTransparency = 1,
-	Position = UDim2.fromOffset(30, 0),
-	Size = UDim2.new(0.42, 0, 1, 0),
+	Position = UDim2.fromOffset(32, 0),
+	Size = UDim2.new(0, 175, 1, 0),
 	Font = Enum.Font.GothamBold,
-	Text = "BLACKGLASS  //  V2.1",
-	TextColor3 = Color3.fromRGB(241, 245, 249),
+	Text = "BLACKGLASS  //  V2.5",
+	TextColor3 = Color3.fromRGB(248, 250, 252),
 	TextSize = 13,
 	TextXAlignment = Enum.TextXAlignment.Left,
 }, titleBar)
 
-bypassBadgeLabel = make("TextLabel", {
-	BackgroundColor3 = Color3.fromRGB(20, 27, 40),
-	Position = UDim2.new(0.42, 0, 0.5, -11),
-	Size = UDim2.fromOffset(140, 22),
-	Font = Enum.Font.Code,
-	Text = hasHookMetamethod and "SHIELD: READY" or "SHIELD: BASIC",
-	TextColor3 = hasHookMetamethod and Color3.fromRGB(52, 211, 153) or Color3.fromRGB(251, 191, 36),
-	TextSize = 10,
-	BorderSizePixel = 0,
-}, titleBar)
-make("UICorner", { CornerRadius = UDim.new(0, 4) }, bypassBadgeLabel)
+local function makeChip(xOffset, width, text, textColor)
+	local chip = make("TextLabel", {
+		BackgroundColor3 = Color3.fromRGB(11, 15, 23),
+		Position = UDim2.new(0, xOffset, 0.5, -11),
+		Size = UDim2.fromOffset(width, 22),
+		Font = Enum.Font.Code,
+		Text = text,
+		TextColor3 = textColor or Color3.fromRGB(148, 163, 184),
+		TextSize = 10,
+		BorderSizePixel = 0,
+	}, titleBar)
+	make("UICorner", { CornerRadius = UDim.new(0, 5) }, chip)
+	make("UIStroke", { Color = Color3.fromRGB(30, 41, 59), Thickness = 1 }, chip)
+	return chip
+end
+
+activeChipLabel = makeChip(210, 74, "ACT: 0", accent().Text)
+speedChipLabel = makeChip(290, 84, "SPD: 64", Color3.fromRGB(125, 211, 252))
+bypassBadgeLabel = makeChip(
+	380,
+	112,
+	hasHookMetamethod and "SHIELD: READY" or "SHIELD: BASIC",
+	hasHookMetamethod and Color3.fromRGB(52, 211, 153) or Color3.fromRGB(251, 191, 36)
+)
 
 statusLabel = make("TextLabel", {
 	BackgroundTransparency = 1,
-	Position = UDim2.new(0.65, 0, 0, 0),
-	Size = UDim2.new(0.27, 0, 1, 0),
+	Position = UDim2.new(1, -182, 0, 0),
+	Size = UDim2.fromOffset(72, 50),
 	Font = Enum.Font.Code,
-	Text = "SYS: READY",
-	TextColor3 = accent().Text,
+	Text = "FPS:60",
+	TextColor3 = Color3.fromRGB(148, 163, 184),
 	TextSize = 11,
 	TextXAlignment = Enum.TextXAlignment.Right,
 }, titleBar)
 
+local minButton = make("TextButton", {
+	Size = UDim2.fromOffset(26, 26),
+	Position = UDim2.new(1, -104, 0.5, -13),
+	BackgroundColor3 = Color3.fromRGB(30, 41, 59),
+	Text = "-",
+	TextColor3 = Color3.fromRGB(226, 232, 240),
+	TextSize = 15,
+	Font = Enum.Font.GothamBold,
+	BorderSizePixel = 0,
+}, titleBar)
+make("UICorner", { CornerRadius = UDim.new(0, 5) }, minButton)
+
+local panicButton = make("TextButton", {
+	Size = UDim2.fromOffset(34, 26),
+	Position = UDim2.new(1, -72, 0.5, -13),
+	BackgroundColor3 = Color3.fromRGB(30, 41, 59),
+	Text = "OFF",
+	TextColor3 = Color3.fromRGB(251, 191, 36),
+	TextSize = 10,
+	Font = Enum.Font.GothamBold,
+	BorderSizePixel = 0,
+}, titleBar)
+make("UICorner", { CornerRadius = UDim.new(0, 5) }, panicButton)
+
 local closeButton = make("TextButton", {
 	Size = UDim2.fromOffset(28, 26),
-	Position = UDim2.new(1, -38, 0.5, -13),
-	BackgroundColor3 = Color3.fromRGB(159, 18, 57),
+	Position = UDim2.new(1, -34, 0.5, -13),
+	BackgroundColor3 = Color3.fromRGB(190, 24, 93),
 	Text = "×",
 	TextColor3 = Color3.new(1, 1, 1),
 	TextSize = 18,
@@ -1128,13 +1370,21 @@ local closeButton = make("TextButton", {
 }, titleBar)
 make("UICorner", { CornerRadius = UDim.new(0, 5) }, closeButton)
 
-local sidebar = make("Frame", {
-	Position = UDim2.fromOffset(12, 58),
-	Size = UDim2.fromOffset(148, 400),
-	BackgroundColor3 = Color3.fromRGB(14, 18, 26),
+bodyRow = make("Frame", {
+	Name = randomTag(),
+	Position = UDim2.fromOffset(12, 60),
+	Size = UDim2.new(1, -24, 1, -72),
+	BackgroundTransparency = 1,
 	BorderSizePixel = 0,
 }, main)
-make("UICorner", { CornerRadius = UDim.new(0, 6) }, sidebar)
+
+local sidebar = make("Frame", {
+	Position = UDim2.fromOffset(0, 0),
+	Size = UDim2.new(0, 158, 1, 0),
+	BackgroundColor3 = Color3.fromRGB(13, 17, 25),
+	BorderSizePixel = 0,
+}, bodyRow)
+make("UICorner", { CornerRadius = UDim.new(0, 8) }, sidebar)
 make("UIStroke", { Color = Color3.fromRGB(28, 36, 52), Thickness = 1 }, sidebar)
 make("UIListLayout", {
 	Padding = UDim.new(0, 6),
@@ -1146,17 +1396,88 @@ make("UIPadding", {
 	PaddingRight = UDim.new(0, 10),
 }, sidebar)
 
+local rightPane = make("Frame", {
+	Position = UDim2.fromOffset(168, 0),
+	Size = UDim2.new(1, -168, 1, 0),
+	BackgroundTransparency = 1,
+}, bodyRow)
+
+local toolBar = make("Frame", {
+	Size = UDim2.new(1, 0, 0, 36),
+	BackgroundColor3 = Color3.fromRGB(13, 17, 25),
+	BorderSizePixel = 0,
+}, rightPane)
+make("UICorner", { CornerRadius = UDim.new(0, 7) }, toolBar)
+make("UIStroke", { Color = Color3.fromRGB(28, 36, 52), Thickness = 1 }, toolBar)
+
+searchBox = make("TextBox", {
+	Position = UDim2.fromOffset(8, 5),
+	Size = UDim2.new(1, -222, 0, 26),
+	BackgroundColor3 = Color3.fromRGB(19, 25, 36),
+	PlaceholderText = "Search features...",
+	PlaceholderColor3 = Color3.fromRGB(100, 116, 139),
+	Text = "",
+	TextColor3 = Color3.fromRGB(241, 245, 249),
+	TextSize = 11,
+	Font = Enum.Font.Gotham,
+	ClearTextOnFocus = false,
+	BorderSizePixel = 0,
+}, toolBar)
+make("UICorner", { CornerRadius = UDim.new(0, 5) }, searchBox)
+
+local function makeQuickBtn(offsetFromRight, width, label, onClick)
+	local b = make("TextButton", {
+		Size = UDim2.fromOffset(width, 26),
+		Position = UDim2.new(1, offsetFromRight, 0.5, -13),
+		BackgroundColor3 = accent().Soft,
+		Text = label,
+		TextColor3 = accent().Text,
+		TextSize = 10,
+		Font = Enum.Font.GothamBold,
+		BorderSizePixel = 0,
+	}, toolBar)
+	make("UICorner", { CornerRadius = UDim.new(0, 5) }, b)
+	make("UIStroke", { Color = accent().Primary, Thickness = 1, Transparency = 0.45 }, b)
+	b.MouseButton1Click:Connect(onClick)
+	return b
+end
+
+makeQuickBtn(-206, 62, "ESP ON", function()
+	state.playerESP = true
+	state.npcESP = true
+	updateESP()
+	refreshToggle("playerESP")
+	refreshToggle("npcESP")
+end)
+
+makeQuickBtn(-138, 62, "FOV ON", function()
+	state.showFOVCircle = true
+	fovCircleFrame.Visible = true
+	syncFovDragState()
+	refreshToggle("showFOVCircle")
+end)
+
+makeQuickBtn(-70, 62, "500 SPD", function()
+	config.WalkSpeed = MAX_SPEED_CAP
+	state.walkSpeed = true
+	state.infiniteSpeed = true
+	enforceWalkSpeed(humanoid())
+	if activePage == "Movement" then
+		renderPage("Movement")
+	end
+end)
+
 local content = make("ScrollingFrame", {
-	Position = UDim2.fromOffset(170, 58),
-	Size = UDim2.new(1, -182, 1, -70),
-	BackgroundColor3 = Color3.fromRGB(14, 18, 26),
+	Position = UDim2.fromOffset(0, 44),
+	Size = UDim2.new(1, 0, 1, -44),
+	BackgroundColor3 = Color3.fromRGB(13, 17, 25),
 	BorderSizePixel = 0,
 	ScrollBarThickness = 4,
 	ScrollBarImageColor3 = accent().Primary,
 	CanvasSize = UDim2.fromOffset(0, 0),
 	AutomaticCanvasSize = Enum.AutomaticSize.Y,
-}, main)
-make("UICorner", { CornerRadius = UDim.new(0, 6) }, content)
+}, rightPane)
+make("UICorner", { CornerRadius = UDim.new(0, 8) }, content)
 make("UIStroke", { Color = Color3.fromRGB(28, 36, 52), Thickness = 1 }, content)
 make("UIListLayout", {
 	Padding = UDim.new(0, 8),
@@ -1169,12 +1490,21 @@ make("UIPadding", {
 	PaddingBottom = UDim.new(0, 12),
 }, content)
 
+local function matchesSearch(label)
+	if searchQuery == "" then
+		return true
+	end
+	return string.find(string.lower(label), searchQuery, 1, true) ~= nil
+end
+
 local function refreshNavStyles()
 	local pal = accent()
 	for label, btn in pairs(navButtons) do
 		local selected = (label == activePage)
-		btn.BackgroundColor3 = selected and pal.Primary or Color3.fromRGB(21, 27, 38)
-		btn.TextColor3 = selected and Color3.new(1, 1, 1) or Color3.fromRGB(186, 198, 214)
+		tweenProp(btn, {
+			BackgroundColor3 = selected and pal.Primary or Color3.fromRGB(20, 26, 38),
+			TextColor3 = selected and Color3.new(1, 1, 1) or Color3.fromRGB(186, 198, 214),
+		}, 0.14)
 	end
 end
 
@@ -1183,17 +1513,20 @@ local function applyTheme()
 	if mainStroke then
 		mainStroke.Color = pal.Primary
 	end
-	if accentDot then
-		accentDot.BackgroundColor3 = pal.Primary
+	if accentBadge then
+		accentBadge.BackgroundColor3 = pal.Primary
 	end
-	if statusLabel then
-		statusLabel.TextColor3 = pal.Text
+	if activeChipLabel then
+		activeChipLabel.TextColor3 = pal.Text
 	end
 	if content then
 		content.ScrollBarImageColor3 = pal.Primary
 	end
 	if fovStroke then
 		fovStroke.Color = pal.Primary
+	end
+	if fovCenterDot then
+		fovCenterDot.BackgroundColor3 = pal.Text
 	end
 	if fovDragHandle then
 		fovDragHandle.TextColor3 = pal.Text
@@ -1219,6 +1552,9 @@ local function clearContent()
 end
 
 local function heading(text)
+	if searchQuery ~= "" then
+		return
+	end
 	local wrap = make("Frame", {
 		BackgroundTransparency = 1,
 		Size = UDim2.new(1, -4, 0, 22),
@@ -1236,22 +1572,34 @@ end
 
 local function rowFrame(height)
 	local frame = make("Frame", {
-		Size = UDim2.new(1, -4, 0, height or 38),
-		BackgroundColor3 = Color3.fromRGB(20, 26, 37),
+		Size = UDim2.new(1, -4, 0, height or 40),
+		BackgroundColor3 = Color3.fromRGB(19, 25, 36),
 		BorderSizePixel = 0,
 	}, content)
-	make("UICorner", { CornerRadius = UDim.new(0, 5) }, frame)
-	make("UIStroke", { Color = Color3.fromRGB(32, 41, 58), Thickness = 1 }, frame)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, frame)
+	local stroke = make("UIStroke", { Color = Color3.fromRGB(32, 41, 58), Thickness = 1 }, frame)
+	frame.MouseEnter:Connect(function()
+		tweenProp(frame, { BackgroundColor3 = Color3.fromRGB(24, 32, 46) }, 0.12)
+		tweenProp(stroke, { Color = accent().Primary, Transparency = 0.45 }, 0.12)
+	end)
+	frame.MouseLeave:Connect(function()
+		tweenProp(frame, { BackgroundColor3 = Color3.fromRGB(19, 25, 36) }, 0.12)
+		tweenProp(stroke, { Color = Color3.fromRGB(32, 41, 58), Transparency = 0 }, 0.12)
+	end)
 	return frame
 end
 
 local function info(text)
+	if searchQuery ~= "" then
+		return
+	end
 	local card = make("Frame", {
-		Size = UDim2.new(1, -4, 0, 42),
-		BackgroundColor3 = Color3.fromRGB(16, 21, 31),
+		Size = UDim2.new(1, -4, 0, 44),
+		BackgroundColor3 = Color3.fromRGB(15, 20, 30),
 		BorderSizePixel = 0,
 	}, content)
-	make("UICorner", { CornerRadius = UDim.new(0, 5) }, card)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, card)
+	make("UIStroke", { Color = Color3.fromRGB(26, 34, 48), Thickness = 1 }, card)
 	make("TextLabel", {
 		BackgroundTransparency = 1,
 		Position = UDim2.fromOffset(10, 4),
@@ -1266,11 +1614,14 @@ local function info(text)
 end
 
 local function addToggle(label, key, callback)
-	local frame = rowFrame(38)
+	if not matchesSearch(label) then
+		return
+	end
+	local frame = rowFrame(40)
 	make("TextLabel", {
 		BackgroundTransparency = 1,
 		Position = UDim2.fromOffset(12, 0),
-		Size = UDim2.new(1, -88, 1, 0),
+		Size = UDim2.new(1, -76, 1, 0),
 		Font = Enum.Font.Gotham,
 		Text = label,
 		TextColor3 = Color3.fromRGB(226, 232, 240),
@@ -1278,30 +1629,40 @@ local function addToggle(label, key, callback)
 		TextXAlignment = Enum.TextXAlignment.Left,
 	}, frame)
 
-	local button = make("TextButton", {
-		Size = UDim2.fromOffset(62, 24),
-		Position = UDim2.new(1, -72, 0.5, -12),
+	local track = make("TextButton", {
+		Size = UDim2.fromOffset(48, 24),
+		Position = UDim2.new(1, -60, 0.5, -12),
 		BackgroundColor3 = state[key] and accent().Primary or Color3.fromRGB(45, 56, 75),
-		Text = state[key] and "ON" or "OFF",
-		TextColor3 = Color3.new(1, 1, 1),
-		TextSize = 11,
-		Font = Enum.Font.GothamBold,
+		Text = "",
+		AutoButtonColor = false,
 		BorderSizePixel = 0,
 	}, frame)
-	make("UICorner", { CornerRadius = UDim.new(0, 4) }, button)
+	make("UICorner", { CornerRadius = UDim.new(1, 0) }, track)
+
+	local knob = make("Frame", {
+		Size = UDim2.fromOffset(18, 18),
+		Position = state[key] and UDim2.fromOffset(27, 3) or UDim2.fromOffset(3, 3),
+		BackgroundColor3 = Color3.fromRGB(248, 250, 252),
+		BorderSizePixel = 0,
+	}, track)
+	make("UICorner", { CornerRadius = UDim.new(1, 0) }, knob)
 
 	local function syncVisual()
-		if not button.Parent then
+		if not track.Parent then
 			return
 		end
 		local active = state[key] and true or false
-		button.Text = active and "ON" or "OFF"
-		button.BackgroundColor3 = active and accent().Primary or Color3.fromRGB(45, 56, 75)
+		tweenProp(track, {
+			BackgroundColor3 = active and accent().Primary or Color3.fromRGB(45, 56, 75),
+		}, 0.14)
+		tweenProp(knob, {
+			Position = active and UDim2.fromOffset(27, 3) or UDim2.fromOffset(3, 3),
+		}, 0.14)
 	end
 
 	toggleUpdaters[key] = syncVisual
 
-	button.MouseButton1Click:Connect(function()
+	track.MouseButton1Click:Connect(function()
 		local nextValue = not state[key]
 		if callback and callback(nextValue) == false then
 			syncVisual()
@@ -1313,7 +1674,10 @@ local function addToggle(label, key, callback)
 end
 
 local function addActionButton(label, buttonText, callback)
-	local frame = rowFrame(38)
+	if not matchesSearch(label .. " " .. buttonText) then
+		return
+	end
+	local frame = rowFrame(40)
 	make("TextLabel", {
 		BackgroundTransparency = 1,
 		Position = UDim2.fromOffset(12, 0),
@@ -1326,8 +1690,8 @@ local function addActionButton(label, buttonText, callback)
 	}, frame)
 
 	local button = make("TextButton", {
-		Size = UDim2.fromOffset(92, 24),
-		Position = UDim2.new(1, -102, 0.5, -12),
+		Size = UDim2.fromOffset(92, 26),
+		Position = UDim2.new(1, -104, 0.5, -13),
 		BackgroundColor3 = accent().Soft,
 		Text = buttonText,
 		TextColor3 = accent().Text,
@@ -1335,8 +1699,15 @@ local function addActionButton(label, buttonText, callback)
 		Font = Enum.Font.GothamBold,
 		BorderSizePixel = 0,
 	}, frame)
-	make("UICorner", { CornerRadius = UDim.new(0, 4) }, button)
-	make("UIStroke", { Color = accent().Primary, Thickness = 1, Transparency = 0.45 }, button)
+	make("UICorner", { CornerRadius = UDim.new(0, 5) }, button)
+	make("UIStroke", { Color = accent().Primary, Thickness = 1, Transparency = 0.4 }, button)
+
+	button.MouseEnter:Connect(function()
+		tweenProp(button, { BackgroundColor3 = accent().Primary, TextColor3 = Color3.new(1, 1, 1) }, 0.12)
+	end)
+	button.MouseLeave:Connect(function()
+		tweenProp(button, { BackgroundColor3 = accent().Soft, TextColor3 = accent().Text }, 0.12)
+	end)
 
 	button.MouseButton1Click:Connect(function()
 		if callback then
@@ -1346,8 +1717,8 @@ local function addActionButton(label, buttonText, callback)
 end
 
 local function applyConfigSideEffects(key)
-	if key == "WalkSpeed" and state.walkSpeed and humanoid() then
-		humanoid().WalkSpeed = config.WalkSpeed
+	if (key == "WalkSpeed" or key == "ShiftBoostSpeed") and (state.walkSpeed or state.infiniteSpeed or state.shiftBoost) then
+		enforceWalkSpeed(humanoid())
 	elseif key == "JumpPower" and state.customJumpPower and humanoid() then
 		applyJumpPower(humanoid())
 	elseif key == "VehicleMultiplier" and state.vehicleSpeed then
@@ -1362,14 +1733,17 @@ local function applyConfigSideEffects(key)
 	end
 end
 
--- Interactive Slider + Numeric Box Control
 local function addSlider(label, key, minimum, maximum, decimals)
+	if not matchesSearch(label) then
+		return
+	end
 	decimals = decimals or 0
-	local frame = rowFrame(52)
+	local frame = rowFrame(56)
+	local currentMax = math.max(maximum, config[key] or maximum)
 
 	make("TextLabel", {
 		BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(12, 4),
+		Position = UDim2.fromOffset(12, 5),
 		Size = UDim2.new(1, -105, 0, 20),
 		Font = Enum.Font.Gotham,
 		Text = label,
@@ -1379,8 +1753,8 @@ local function addSlider(label, key, minimum, maximum, decimals)
 	}, frame)
 
 	local box = make("TextBox", {
-		Size = UDim2.fromOffset(74, 20),
-		Position = UDim2.new(1, -84, 0, 5),
+		Size = UDim2.fromOffset(74, 21),
+		Position = UDim2.new(1, -86, 0, 5),
 		BackgroundColor3 = Color3.fromRGB(11, 14, 21),
 		Text = tostring(config[key]),
 		TextColor3 = accent().Text,
@@ -1390,9 +1764,10 @@ local function addSlider(label, key, minimum, maximum, decimals)
 		BorderSizePixel = 0,
 	}, frame)
 	make("UICorner", { CornerRadius = UDim.new(0, 4) }, box)
+	make("UIStroke", { Color = Color3.fromRGB(32, 41, 58), Thickness = 1 }, box)
 
 	local track = make("TextButton", {
-		Position = UDim2.fromOffset(12, 32),
+		Position = UDim2.fromOffset(12, 35),
 		Size = UDim2.new(1, -24, 0, 8),
 		BackgroundColor3 = Color3.fromRGB(11, 14, 21),
 		Text = "",
@@ -1401,14 +1776,29 @@ local function addSlider(label, key, minimum, maximum, decimals)
 	}, frame)
 	make("UICorner", { CornerRadius = UDim.new(1, 0) }, track)
 
+	local initAlpha = math.clamp((config[key] - minimum) / math.max(currentMax - minimum, 1e-4), 0, 1)
 	local fill = make("Frame", {
-		Size = UDim2.fromScale(math.clamp((config[key] - minimum) / (maximum - minimum), 0, 1), 1),
-		BackgroundColor3 = accent().Primary,
+		Size = UDim2.fromScale(initAlpha, 1),
+		BackgroundColor3 = Color3.new(1, 1, 1),
 		BorderSizePixel = 0,
 	}, track)
 	make("UICorner", { CornerRadius = UDim.new(1, 0) }, fill)
+	attachGradient(fill, accent().Primary, accent().Secondary, 0)
 
-	local function setValue(rawVal)
+	local thumb = make("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new(initAlpha, 0, 0.5, 0),
+		Size = UDim2.fromOffset(14, 14),
+		BackgroundColor3 = Color3.fromRGB(248, 250, 252),
+		BorderSizePixel = 0,
+	}, track)
+	make("UICorner", { CornerRadius = UDim.new(1, 0) }, thumb)
+	make("UIStroke", { Color = accent().Primary, Thickness = 2 }, thumb)
+
+	local function setValue(rawVal, allowExpandMax)
+		if allowExpandMax and rawVal > currentMax then
+			currentMax = math.min(rawVal, maximum)
+		end
 		local clamped = math.clamp(rawVal, minimum, maximum)
 		if decimals > 0 then
 			local mult = 10 ^ decimals
@@ -1418,8 +1808,9 @@ local function addSlider(label, key, minimum, maximum, decimals)
 		end
 		config[key] = clamped
 		box.Text = tostring(clamped)
-		local alpha = math.clamp((clamped - minimum) / (maximum - minimum), 0, 1)
+		local alpha = math.clamp((clamped - minimum) / math.max(currentMax - minimum, 1e-4), 0, 1)
 		fill.Size = UDim2.fromScale(alpha, 1)
+		thumb.Position = UDim2.new(alpha, 0, 0.5, 0)
 		applyConfigSideEffects(key)
 	end
 
@@ -1428,7 +1819,7 @@ local function addSlider(label, key, minimum, maximum, decimals)
 		local absPos = track.AbsolutePosition.X
 		local absWidth = math.max(track.AbsoluteSize.X, 1)
 		local alpha = math.clamp((screenX - absPos) / absWidth, 0, 1)
-		setValue(minimum + alpha * (maximum - minimum))
+		setValue(minimum + alpha * (currentMax - minimum), false)
 	end
 
 	track.InputBegan:Connect(function(input)
@@ -1464,27 +1855,54 @@ local function addSlider(label, key, minimum, maximum, decimals)
 			box.Text = tostring(config[key])
 			return
 		end
-		setValue(number)
+		setValue(number, true)
 	end)
 end
 
-local function renderPage(name)
+renderPage = function(name)
 	activePage = name
 	refreshNavStyles()
 	clearContent()
 
 	if name == "Movement" then
-		heading("CHARACTER LOCOMOTION")
+		heading("SPEED & LOCOMOTION (MAX 500)")
 		addToggle("WalkSpeed override", "walkSpeed", function(on)
 			local hum = humanoid()
 			if not hum then
 				return false
 			end
-			if on then
-				hum.WalkSpeed = config.WalkSpeed
+			state.walkSpeed = on
+			if on or state.infiniteSpeed then
+				enforceWalkSpeed(hum)
+			else
+				hum.WalkSpeed = DEFAULT_WALK_SPEED
 			end
 		end)
-		addSlider("WalkSpeed value", "WalkSpeed", 16, 120, 0)
+		addToggle("Infinite / 500 Speed Lock", "infiniteSpeed", function(on)
+			local hum = humanoid()
+			if not hum then
+				return false
+			end
+			state.infiniteSpeed = on
+			if on then
+				state.walkSpeed = true
+				refreshToggle("walkSpeed")
+				enforceWalkSpeed(hum)
+			elseif not state.walkSpeed then
+				hum.WalkSpeed = DEFAULT_WALK_SPEED
+			end
+		end)
+		addSlider("WalkSpeed value (16–500)", "WalkSpeed", 16, MAX_SPEED_CAP, 0)
+		addToggle("Shift Boost (Hold Shift)", "shiftBoost", function(on)
+			if not on then
+				wasShiftBoosting = false
+				local hum = humanoid()
+				if hum then
+					hum.WalkSpeed = (state.walkSpeed or state.infiniteSpeed) and config.WalkSpeed or DEFAULT_WALK_SPEED
+				end
+			end
+		end)
+		addSlider("Shift Boost speed (20–500)", "ShiftBoostSpeed", 20, MAX_SPEED_CAP, 0)
 		addToggle("Jump override (Power/Height)", "customJumpPower", function(on)
 			local hum = humanoid()
 			if not hum then
@@ -1493,7 +1911,7 @@ local function renderPage(name)
 			state.customJumpPower = on
 			applyJumpPower(hum)
 		end)
-		addSlider("Jump value", "JumpPower", 25, 160, 0)
+		addSlider("Jump value", "JumpPower", 25, 200, 0)
 		addToggle("Infinite Jump", "infiniteJump")
 		addToggle("Noclip", "noclip", function(on)
 			setNoclip(on)
@@ -1502,7 +1920,7 @@ local function renderPage(name)
 		addToggle("Character Fly", "characterFly", function(on)
 			return setCharacterFly(on)
 		end)
-		addSlider("Fly speed", "FlySpeed", 10, 180, 0)
+		addSlider("Fly speed (10–500)", "FlySpeed", 10, MAX_SPEED_CAP, 0)
 		heading("ORBIT & TELEPORT")
 		addToggle("Orbit Nearest Target", "orbitPlayer", function(on)
 			return setOrbitPlayer(on)
@@ -1514,17 +1932,19 @@ local function renderPage(name)
 			local myRoot = rootPart()
 			local target = findNearestTarget(nil)
 			if myRoot and target then
-				myRoot.CFrame = target.CFrame + Vector3.new(0, 3, 3)
+				pcall(function()
+					myRoot.CFrame = target.CFrame + Vector3.new(0, 3, 3)
+				end)
 			end
 		end)
-		info("WASD + Space + Left Ctrl for Fly. Enable Property Spoof in Bypass if a game checks WalkSpeed/Jump.")
+		info("Speed cap is 500. Use 'Infinite / 500 Speed Lock' or 'Shift Boost' for continuous speed enforcement.")
 	elseif name == "Vehicle" then
 		heading("VEHICLE CONTROLS")
-		addSlider("Speed multiplier", "VehicleMultiplier", 1, 5, 1)
+		addSlider("Speed multiplier", "VehicleMultiplier", 1, 10, 1)
 		addToggle("Vehicle speed", "vehicleSpeed", function(on)
 			return setVehicleSpeed(on)
 		end)
-		addSlider("Vehicle fly speed", "VehicleFlySpeed", 20, 200, 0)
+		addSlider("Vehicle fly speed (20–500)", "VehicleFlySpeed", 20, MAX_SPEED_CAP, 0)
 		addToggle("Vehicle Fly", "vehicleFly", function(on)
 			return setVehicleFly(on)
 		end)
@@ -1565,11 +1985,11 @@ local function renderPage(name)
 		info("Enable 'Drag FOV Circle' to reposition the circle anywhere on screen; targeting locks onto the circle's center.")
 	elseif name == "Visuals" then
 		heading("ESP & CAMERA")
-		addToggle("Player ESP (Highlight)", "playerESP", function(on)
+		addToggle("Player ESP (Highlight + Tag)", "playerESP", function(on)
 			state.playerESP = on
 			updateESP()
 		end)
-		addToggle("TestNPC ESP (Highlight)", "npcESP", function(on)
+		addToggle("TestNPC ESP (Highlight + Tag)", "npcESP", function(on)
 			state.npcESP = on
 			updateESP()
 		end)
@@ -1598,7 +2018,7 @@ local function renderPage(name)
 			camera.FieldOfView = on and config.FieldOfView or oldFOV
 		end)
 		addSlider("Field of View", "FieldOfView", 40, 120, 0)
-		info("Player ESP colors enemies crimson and teammates emerald when Team Check is enabled.")
+		info("ESP shows a live highlight and overhead HP/distance tag for players and tagged TestNPC models.")
 	elseif name == "Bypass" then
 		heading("CLIENT ANTI-CHEAT & ADONIS SHIELD")
 		addToggle("Block Client Kick (player:Kick)", "acBlockKick", function(on)
@@ -1654,39 +2074,9 @@ local function renderPage(name)
 			applyTheme()
 		end)
 		addActionButton("Reset all active features", "Reset OFF", function()
-			state.walkSpeed = false
-			state.customJumpPower = false
-			state.infiniteJump = false
-			setNoclip(false)
-			setCharacterFly(false)
-			setOrbitPlayer(false)
-			setVehicleSpeed(false)
-			setVehicleFly(false)
-			restoreSpectate()
-			state.playerESP = false
-			state.npcESP = false
-			state.showFOVCircle = false
-			state.dragFOVCircle = false
-			fovCircleFrame.Visible = false
-			syncFovDragState()
-			state.cameraAimbot = false
-			state.silentAim = false
-			state.rapidFire = false
-			if state.fullbright then
-				state.fullbright = false
-				for property, value in pairs(oldLighting) do
-					pcall(function()
-						Lighting[property] = value
-					end)
-				end
+			if resetAllFeatures then
+				resetAllFeatures()
 			end
-			if state.customFOV and workspace.CurrentCamera then
-				state.customFOV = false
-				pcall(function()
-					workspace.CurrentCamera.FieldOfView = oldFOV
-				end)
-			end
-			updateESP()
 			renderPage("Settings")
 		end)
 		addActionButton("Unload & cleanup script", "Unload", function()
@@ -1704,17 +2094,66 @@ local function renderPage(name)
 	end
 end
 
+searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+	searchQuery = string.lower(string.match(searchBox.Text, "^%s*(.-)%s*$") or "")
+	renderPage(activePage)
+end)
+
+resetAllFeatures = function()
+	state.walkSpeed = false
+	state.infiniteSpeed = false
+	state.shiftBoost = false
+	wasShiftBoosting = false
+	state.customJumpPower = false
+	state.infiniteJump = false
+	setNoclip(false)
+	setCharacterFly(false)
+	setOrbitPlayer(false)
+	setVehicleSpeed(false)
+	setVehicleFly(false)
+	restoreSpectate()
+	state.playerESP = false
+	state.npcESP = false
+	state.showFOVCircle = false
+	state.dragFOVCircle = false
+	if fovCircleFrame then
+		fovCircleFrame.Visible = false
+	end
+	syncFovDragState()
+	state.cameraAimbot = false
+	state.silentAim = false
+	state.rapidFire = false
+	if humanoid() then
+		humanoid().WalkSpeed = DEFAULT_WALK_SPEED
+	end
+	if state.fullbright then
+		state.fullbright = false
+		for property, value in pairs(oldLighting) do
+			pcall(function()
+				Lighting[property] = value
+			end)
+		end
+	end
+	if state.customFOV and workspace.CurrentCamera then
+		state.customFOV = false
+		pcall(function()
+			workspace.CurrentCamera.FieldOfView = oldFOV
+		end)
+	end
+	updateESP()
+end
+
 local function addNavButton(label)
 	local button = make("TextButton", {
-		Size = UDim2.new(1, 0, 0, 35),
-		BackgroundColor3 = Color3.fromRGB(21, 27, 38),
+		Size = UDim2.new(1, 0, 0, 36),
+		BackgroundColor3 = Color3.fromRGB(20, 26, 38),
 		Text = label,
 		TextColor3 = Color3.fromRGB(186, 198, 214),
 		TextSize = 12,
 		Font = Enum.Font.GothamSemibold,
 		BorderSizePixel = 0,
 	}, sidebar)
-	make("UICorner", { CornerRadius = UDim.new(0, 5) }, button)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, button)
 	navButtons[label] = button
 	button.MouseButton1Click:Connect(function()
 		renderPage(label)
@@ -1771,6 +2210,22 @@ do
 	end))
 end
 
+minButton.MouseButton1Click:Connect(function()
+	minimized = not minimized
+	minButton.Text = minimized and "+" or "-"
+	if bodyRow then
+		bodyRow.Visible = not minimized
+	end
+	tweenProp(main, {
+		Size = minimized and UDim2.fromOffset(720, 50) or UDim2.fromOffset(720, 520),
+	}, 0.16)
+end)
+
+panicButton.MouseButton1Click:Connect(function()
+	resetAllFeatures()
+	renderPage(activePage)
+end)
+
 closeButton.MouseButton1Click:Connect(function()
 	main.Visible = false
 end)
@@ -1794,19 +2249,31 @@ addConnection(UserInputService.InputBegan:Connect(function(input, processed)
 	end
 end))
 
+addConnection(UserInputService.JumpRequest:Connect(function()
+	if state.infiniteJump then
+		local hum = humanoid()
+		if hum and hum:GetState() ~= Enum.HumanoidStateType.Dead then
+			hum:ChangeState(Enum.HumanoidStateType.Jumping)
+		end
+	end
+end))
+
 addConnection(RunService.Stepped:Connect(function()
 	if state.noclip then
 		applyNoclipStep()
+	end
+	if state.infiniteSpeed or state.shiftBoost then
+		enforceWalkSpeed(humanoid())
 	end
 end))
 
 addConnection(RunService.Heartbeat:Connect(function(dt)
 	local hum = humanoid()
-	if state.walkSpeed and hum then
-		hum.WalkSpeed = config.WalkSpeed
-	end
-	if state.customJumpPower and hum then
-		applyJumpPower(hum)
+	if hum then
+		enforceWalkSpeed(hum)
+		if state.customJumpPower then
+			applyJumpPower(hum)
+		end
 	end
 
 	if state.characterFly then
@@ -1923,16 +2390,26 @@ addConnection(RunService.RenderStepped:Connect(function(dt)
 	local camera = workspace.CurrentCamera
 	activeCamera = camera
 
-	-- Throttle HUD text updates to 4 Hz
+	if state.playerESP or state.npcESP then
+		refreshEspLabels(now)
+	end
+
 	if now - lastStatusTick >= 0.25 then
 		lastStatusTick = now
 		if statusLabel and dt and dt > 0 then
-			statusLabel.Text = string.format("FPS:%d | %s", math.clamp(math.floor(1 / dt + 0.5), 1, 999), activePage:upper())
+			statusLabel.Text = string.format("FPS:%d", math.clamp(math.floor(1 / dt + 0.5), 1, 999))
+		end
+		if activeChipLabel then
+			activeChipLabel.Text = string.format("ACT: %d", countActiveFeatures())
+		end
+		if speedChipLabel then
+			local dispSpeed = getTargetWalkSpeed() or config.WalkSpeed
+			speedChipLabel.Text = string.format("SPD: %d", dispSpeed)
 		end
 		if bypassBadgeLabel then
 			local totalBlocked = bypassStats.blockedKicks + bypassStats.blockedRemotes + bypassStats.neutralizedFuncs
 			if totalBlocked > 0 then
-				bypassBadgeLabel.Text = string.format("SHIELD: %d BLOCKED", totalBlocked)
+				bypassBadgeLabel.Text = string.format("SHIELD: %d BLK", totalBlocked)
 			end
 		end
 	end
@@ -1942,7 +2419,6 @@ addConnection(RunService.RenderStepped:Connect(function(dt)
 		fovCircleFrame.Size = UDim2.fromOffset(diameter, diameter)
 		fovCircleFrame.Position = fovCustomPos or UDim2.fromScale(0.5, 0.5)
 
-		-- Throttle FOV lock color check to ~15 Hz
 		if (state.cameraAimbot or state.silentAim) and (now - lastFovCheckTick >= 0.065) then
 			lastFovCheckTick = now
 			fovHasTarget = findNearestTarget(config.AimbotFOV) ~= nil
@@ -1976,6 +2452,7 @@ end))
 
 local function setupCharacterCache(charModel)
 	activeHumanoid = nil
+	wasShiftBoosting = false
 	rebuildCachedCharParts(charModel)
 	if not charModel then
 		return
@@ -2001,9 +2478,7 @@ addConnection(player.CharacterAdded:Connect(function(newCharacter)
 	local hum = newCharacter:WaitForChild("Humanoid", 5)
 	if hum and hum:IsA("Humanoid") then
 		activeHumanoid = hum
-		if state.walkSpeed then
-			hum.WalkSpeed = config.WalkSpeed
-		end
+		enforceWalkSpeed(hum)
 		if state.customJumpPower then
 			applyJumpPower(hum)
 		end
@@ -2021,20 +2496,47 @@ addConnection(player.CharacterAdded:Connect(function(newCharacter)
 	if state.noclip then
 		applyNoclipStep()
 	end
+	if state.playerESP or state.npcESP then
+		task.defer(updateESP)
+	end
 end))
 
-addConnection(Players.PlayerAdded:Connect(function(other)
-	addConnection(other.CharacterAdded:Connect(function()
+addConnection(player:GetPropertyChangedSignal("Team"):Connect(function()
+	if state.playerESP then
 		task.defer(updateESP)
+	end
+end))
+
+local function bindOtherPlayer(other)
+	if other == player then
+		return
+	end
+	addConnection(other.CharacterAdded:Connect(function()
+		if state.playerESP then
+			task.defer(updateESP)
+		end
 	end))
+	addConnection(other.CharacterRemoving:Connect(function(charModel)
+		if charModel then
+			removeESP(charModel)
+		end
+	end))
+	addConnection(other:GetPropertyChangedSignal("Team"):Connect(function()
+		if state.playerESP then
+			task.defer(updateESP)
+		end
+	end))
+end
+
+addConnection(Players.PlayerAdded:Connect(function(other)
+	bindOtherPlayer(other)
+	if state.playerESP then
+		task.defer(updateESP)
+	end
 end))
 
 for _, other in ipairs(Players:GetPlayers()) do
-	if other ~= player then
-		addConnection(other.CharacterAdded:Connect(function()
-			task.defer(updateESP)
-		end))
-	end
+	bindOtherPlayer(other)
 end
 
 addConnection(Players.PlayerRemoving:Connect(function(other)
@@ -2044,7 +2546,9 @@ addConnection(Players.PlayerRemoving:Connect(function(other)
 end))
 
 addConnection(CollectionService:GetInstanceAddedSignal("TestNPC"):Connect(function()
-	task.defer(updateESP)
+	if state.npcESP then
+		task.defer(updateESP)
+	end
 end))
 addConnection(CollectionService:GetInstanceRemovedSignal("TestNPC"):Connect(function(instance)
 	removeESP(instance)
@@ -2056,6 +2560,9 @@ cleanupAll = function()
 	end
 	cleanedUp = true
 	state.walkSpeed = false
+	state.infiniteSpeed = false
+	state.shiftBoost = false
+	wasShiftBoosting = false
 	state.customJumpPower = false
 	state.infiniteJump = false
 	state.noclip = false
@@ -2091,7 +2598,7 @@ cleanupAll = function()
 	end
 	table.clear(connections)
 
-	for model in pairs(espHighlights) do
+	for model in pairs(espEntries) do
 		removeESP(model)
 	end
 
