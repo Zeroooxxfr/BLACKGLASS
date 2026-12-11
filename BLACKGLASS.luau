@@ -1,4 +1,4 @@
--- BLACKGLASS v3.2 | Overhauled GUI + Curve Link + Zero-Cooldown Hold-LMB Rapid Fire + Force Tool
+-- BLACKGLASS v3.3 | Renewed GUI + Player Selector + Direct Teleport Orbit + Walk Fling + Extra Features
 
 local getGlobalEnv = (type(getgenv) == "function") and getgenv or function()
 	return _G
@@ -104,9 +104,11 @@ local config = {
 	WalkSpeed = 64,
 	ShiftBoostSpeed = 140,
 	JumpPower = 75,
-	OrbitRadius = 12,
-	OrbitSpeed = 4.5,
-	OrbitHeight = 2,
+	OrbitRadius = 10,
+	OrbitSpeed = 5.0,
+	OrbitHeight = 1.5,
+	OrbitStepRate = 0.04,
+	WalkFlingPower = 185,
 	VehicleMultiplier = 2.0,
 	CarFlingPower = 180,
 	FlySpeed = 80,
@@ -132,6 +134,8 @@ local state = {
 	noclip = false,
 	characterFly = false,
 	orbitPlayer = false,
+	walkFling = false,
+	autoRespawn = false,
 	vehicleSpeed = false,
 	vehicleFly = false,
 	fullbright = false,
@@ -171,6 +175,7 @@ local oldFOV = initialCamera and initialCamera.FieldOfView or 70
 
 local cleanedUp = false
 local startupReady = false
+local selectedPlayerUserId = nil
 local gui, espFolder, curveFolder, dockPill, inspectorCard, inspectorText
 local curveNodes = {}
 local fovCircleFrame, fovStroke, fovCenterDot, fovDragHandle
@@ -181,8 +186,9 @@ local activePage = "Movement"
 local searchQuery = ""
 local minimized = false
 local flyAttachment, flyVelocity
-local orbitAttachment, orbitVelocity
 local orbitAngle = 0
+local lastOrbitTpTick = 0
+local lastWalkFlingTick = 0
 local vehicleAttachment, vehicleVelocity
 local lastRapidFireTick = 0
 local lastFovCheckTick = 0
@@ -265,6 +271,26 @@ local function rootPart()
 		or model.PrimaryPart
 end
 
+local function getSelectedPlayer()
+	if not selectedPlayerUserId then
+		return nil
+	end
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr.UserId == selectedPlayerUserId and plr ~= player then
+			return plr
+		end
+	end
+	return nil
+end
+
+local function getSelectedPlayerName()
+	local plr = getSelectedPlayer()
+	if plr then
+		return plr.DisplayName or plr.Name
+	end
+	return "Nearest Target"
+end
+
 local function equippedTool()
 	local model = character()
 	if not model then
@@ -318,7 +344,6 @@ local function forceEquipToolIfNeeded()
 	return nil
 end
 
--- Zero-cooldown rapid fire while holding Left Mouse Button (LMB)
 local function stepHoldRapidFire(now)
 	if not state.rapidFire or cleanedUp or not startupReady then
 		return
@@ -566,6 +591,116 @@ local function findNearestTarget(useFovFilter)
 	return bestPart
 end
 
+local function getOrbitTargetPart()
+	local picked = getSelectedPlayer()
+	if picked and picked.Character then
+		local part = picked.Character:FindFirstChild("HumanoidRootPart") or getAimPart(picked.Character)
+		if part and part.Parent then
+			return part
+		end
+	end
+	return findNearestTarget(false)
+end
+
+-- Direct teleport orbit: snaps CFrame around target without flying/velocity toward target
+local function stepDirectTeleportOrbit(dt, now)
+	if not state.orbitPlayer or cleanedUp or not startupReady then
+		return
+	end
+	local stepInterval = math.clamp(tonumber(config.OrbitStepRate) or 0.04, 0.015, 0.35)
+	if (now - lastOrbitTpTick) < stepInterval then
+		return
+	end
+	local myRoot = rootPart()
+	local targetPart = getOrbitTargetPart()
+	if not myRoot or not targetPart then
+		return
+	end
+	lastOrbitTpTick = now
+	orbitAngle += (tonumber(config.OrbitSpeed) or 5.0) * math.max(dt, stepInterval)
+	local radius = math.clamp(tonumber(config.OrbitRadius) or 10, 2, 80)
+	local heightOff = math.clamp(tonumber(config.OrbitHeight) or 1.5, -15, 30)
+	local offset = Vector3.new(
+		math.cos(orbitAngle) * radius,
+		heightOff,
+		math.sin(orbitAngle) * radius
+	)
+	local destPos = targetPart.Position + offset
+	pcall(function()
+		myRoot.AssemblyLinearVelocity = Vector3.zero
+		myRoot.AssemblyAngularVelocity = Vector3.zero
+		myRoot.CFrame = CFrame.lookAt(destPos, targetPart.Position)
+	end)
+end
+
+local function teleportToTargetOnce()
+	local myRoot = rootPart()
+	local targetPart = getOrbitTargetPart()
+	if not myRoot or not targetPart then
+		return false
+	end
+	local dest = targetPart.Position + Vector3.new(0, 2.5, 3)
+	pcall(function()
+		myRoot.AssemblyLinearVelocity = Vector3.zero
+		myRoot.AssemblyAngularVelocity = Vector3.zero
+		myRoot.CFrame = CFrame.lookAt(dest, targetPart.Position)
+	end)
+	return true
+end
+
+local function triggerWalkFlingImpulse(hitPart)
+	local myRoot = rootPart()
+	if not myRoot or not hitPart or not hitPart:IsA("BasePart") then
+		return
+	end
+	local power = math.clamp(tonumber(config.WalkFlingPower) or 185, 40, 600)
+	local away = hitPart.Position - myRoot.Position
+	local dir = away.Magnitude > 0.1 and Vector3.new(away.X, 0, away.Z).Unit or myRoot.CFrame.LookVector
+	local impulse = (dir * power) + Vector3.new(0, power * 0.72, 0)
+	local spin = Vector3.new(
+		math.random(-40, 40),
+		math.random(-55, 55),
+		math.random(-40, 40)
+	)
+	pcall(function()
+		if hitPart.Anchored then
+			return
+		end
+		local assemblyRoot = hitPart.AssemblyRootPart or hitPart
+		if assemblyRoot and not assemblyRoot.Anchored then
+			assemblyRoot.AssemblyLinearVelocity = impulse
+			assemblyRoot.AssemblyAngularVelocity = spin
+		end
+	end)
+end
+
+local function stepWalkFling(now)
+	if not state.walkFling or cleanedUp or not startupReady then
+		return
+	end
+	if (now - lastWalkFlingTick) < 0.06 then
+		return
+	end
+	local myRoot = rootPart()
+	local myChar = character()
+	if not myRoot or not myChar then
+		return
+	end
+	local speedMag = myRoot.AssemblyLinearVelocity.Magnitude
+	if speedMag < 4 then
+		return
+	end
+	lastWalkFlingTick = now
+	for _, other in ipairs(Players:GetPlayers()) do
+		if other ~= player and other.Character and other.Character ~= myChar then
+			local otherRoot = other.Character:FindFirstChild("HumanoidRootPart") or getAimPart(other.Character)
+			if otherRoot and (otherRoot.Position - myRoot.Position).Magnitude <= 6.5 then
+				triggerWalkFlingImpulse(otherRoot)
+			end
+		end
+	end
+end
+
 local function restoreSpectate()
 	state.spectating = false
 	refreshToggle("spectating")
@@ -586,7 +721,7 @@ local function setSpectateNearest(enabled)
 		restoreSpectate()
 		return true
 	end
-	local targetPart = findNearestTarget(false)
+	local targetPart = getOrbitTargetPart()
 	local targetModel = targetPart and targetPart:FindFirstAncestorOfClass("Model")
 	local targetHum = targetModel and targetModel:FindFirstChildOfClass("Humanoid")
 	if not targetHum then
@@ -661,47 +796,19 @@ local function destroyFly()
 	end
 end
 
-local function destroyOrbit()
-	if orbitVelocity then
-		pcall(function()
-			orbitVelocity:Destroy()
-		end)
-	end
-	if orbitAttachment then
-		pcall(function()
-			orbitAttachment:Destroy()
-		end)
-	end
-	orbitVelocity, orbitAttachment = nil, nil
-end
-
 local function setOrbitPlayer(enabled)
 	state.orbitPlayer = enabled
-	destroyOrbit()
 	refreshToggle("orbitPlayer")
-
-	if not enabled then
-		return true
+	if enabled then
+		local myRoot = rootPart()
+		local targetPart = getOrbitTargetPart()
+		if not myRoot or not targetPart then
+			state.orbitPlayer = false
+			refreshToggle("orbitPlayer")
+			return false
+		end
+		stepDirectTeleportOrbit(0.05, os.clock())
 	end
-
-	local root = rootPart()
-	if not root then
-		state.orbitPlayer = false
-		refreshToggle("orbitPlayer")
-		return false
-	end
-
-	orbitAttachment = Instance.new("Attachment")
-	orbitAttachment.Name = randomTag()
-	orbitAttachment.Parent = root
-
-	orbitVelocity = Instance.new("LinearVelocity")
-	orbitVelocity.Name = randomTag()
-	orbitVelocity.Attachment0 = orbitAttachment
-	orbitVelocity.RelativeTo = Enum.ActuatorRelativeTo.World
-	orbitVelocity.MaxForce = math.huge
-	orbitVelocity.VectorVelocity = Vector3.zero
-	orbitVelocity.Parent = root
 	return true
 end
 
@@ -846,6 +953,16 @@ local function rebuildCachedCharParts(model)
 			if count <= 180 then
 				table.insert(cachedCharParts, desc)
 			end
+			if desc.Name == "HumanoidRootPart" or desc.Name == "LeftFoot" or desc.Name == "RightFoot" or desc.Name == "Left Leg" or desc.Name == "Right Leg" then
+				addConnection(desc.Touched:Connect(function(hit)
+					if state.walkFling and hit and hit.Parent then
+						local hitModel = hit:FindFirstAncestorOfClass("Model")
+						if hitModel and hitModel ~= character() then
+							triggerWalkFlingImpulse(hit)
+						end
+					end
+				end))
+			end
 		end
 	end
 end
@@ -957,10 +1074,10 @@ local function ensureEspEntry(model, displayName, fillColor)
 		local billboard = Instance.new("BillboardGui")
 		billboard.Name = randomTag()
 		billboard.Adornee = adornee
-		billboard.Size = UDim2.fromOffset(140, 26)
+		billboard.Size = UDim2.fromOffset(152, 26)
 		billboard.StudsOffset = Vector3.new(0, 2.4, 0)
 		billboard.AlwaysOnTop = true
-		billboard.MaxDistance = 1200
+		billboard.MaxDistance = 1400
 		billboard.Parent = espFolder
 
 		local tagLabel = Instance.new("TextLabel")
@@ -1022,11 +1139,13 @@ updateESP = function()
 			if other ~= player and other.Character then
 				local hum = other.Character:FindFirstChildOfClass("Humanoid")
 				if not hum or hum.Health > 0 then
+					local isPicked = (selectedPlayerUserId == other.UserId)
 					validTargets[other.Character] = {
-						name = other.DisplayName or other.Name,
-						color = isEnemyPlayer(other)
-							and Color3.fromRGB(244, 63, 94)
-							or Color3.fromRGB(16, 185, 129),
+						name = (isPicked and "★ " or "") .. (other.DisplayName or other.Name),
+						color = isPicked and Color3.fromRGB(250, 204, 21)
+							or (isEnemyPlayer(other)
+								and Color3.fromRGB(244, 63, 94)
+								or Color3.fromRGB(16, 185, 129)),
 					}
 				end
 			end
@@ -1517,14 +1636,13 @@ do
 	end))
 end
 
--- Floating dock pill when window is closed
 dockPill = make("TextButton", {
 	Name = randomTag(),
 	AnchorPoint = Vector2.new(0.5, 0),
 	Position = UDim2.new(0.5, 0, 0, 14),
-	Size = UDim2.fromOffset(178, 34),
-	BackgroundColor3 = Color3.fromRGB(14, 19, 30),
-	Text = "◆  BLACKGLASS  v3.2",
+	Size = UDim2.fromOffset(192, 36),
+	BackgroundColor3 = Color3.fromRGB(11, 14, 22),
+	Text = "◆  BLACKGLASS  v3.3",
 	TextColor3 = accent().Text,
 	TextSize = 11,
 	Font = Enum.Font.GothamBold,
@@ -1534,7 +1652,7 @@ dockPill = make("TextButton", {
 	Visible = false,
 }, gui)
 make("UICorner", { CornerRadius = UDim.new(1, 0) }, dockPill)
-make("UIStroke", { Color = accent().Primary, Thickness = 1.3, Transparency = 0.2 }, dockPill)
+make("UIStroke", { Color = accent().Primary, Thickness = 1.4, Transparency = 0.15 }, dockPill)
 
 setMenuVisible = function(vis)
 	if not main then
@@ -1552,37 +1670,37 @@ end)
 
 main = make("Frame", {
 	Name = randomTag(),
-	Size = UDim2.fromOffset(820, 560),
-	Position = UDim2.new(0.5, -410, 0.5, -280),
-	BackgroundColor3 = Color3.fromRGB(9, 12, 19),
+	Size = UDim2.fromOffset(860, 580),
+	Position = UDim2.new(0.5, -430, 0.5, -290),
+	BackgroundColor3 = Color3.fromRGB(8, 10, 16),
 	ZIndex = 10,
 	BorderSizePixel = 0,
 }, gui)
-make("UICorner", { CornerRadius = UDim.new(0, 12) }, main)
-mainStroke = make("UIStroke", { Color = accent().Primary, Thickness = 1.5, Transparency = 0.2 }, main)
-attachGradient(main, Color3.fromRGB(15, 21, 34), Color3.fromRGB(7, 10, 16), 135)
+make("UICorner", { CornerRadius = UDim.new(0, 14) }, main)
+mainStroke = make("UIStroke", { Color = accent().Primary, Thickness = 1.5, Transparency = 0.18 }, main)
+attachGradient(main, Color3.fromRGB(14, 18, 29), Color3.fromRGB(6, 8, 13), 135)
 uiScale = make("UIScale", { Scale = config.MenuScale }, main)
 
 local titleBar = make("Frame", {
 	Name = randomTag(),
-	Size = UDim2.new(1, 0, 0, 54),
-	BackgroundColor3 = Color3.fromRGB(14, 19, 30),
+	Size = UDim2.new(1, 0, 0, 56),
+	BackgroundColor3 = Color3.fromRGB(12, 16, 25),
 	ZIndex = 12,
 	BorderSizePixel = 0,
 }, main)
-make("UICorner", { CornerRadius = UDim.new(0, 12) }, titleBar)
-attachGradient(titleBar, Color3.fromRGB(22, 30, 47), Color3.fromRGB(12, 16, 26), 90)
+make("UICorner", { CornerRadius = UDim.new(0, 14) }, titleBar)
+attachGradient(titleBar, Color3.fromRGB(20, 26, 41), Color3.fromRGB(10, 13, 21), 90)
 
 make("Frame", {
 	Size = UDim2.new(1, 0, 0, 1),
 	Position = UDim2.new(0, 0, 1, -1),
-	BackgroundColor3 = Color3.fromRGB(30, 41, 59),
+	BackgroundColor3 = Color3.fromRGB(28, 37, 54),
 	BorderSizePixel = 0,
 }, titleBar)
 
 local accentBadge = make("Frame", {
-	Size = UDim2.fromOffset(10, 26),
-	Position = UDim2.fromOffset(14, 14),
+	Size = UDim2.fromOffset(6, 30),
+	Position = UDim2.fromOffset(14, 13),
 	BackgroundColor3 = accent().Primary,
 	BorderSizePixel = 0,
 }, titleBar)
@@ -1590,10 +1708,10 @@ make("UICorner", { CornerRadius = UDim.new(1, 0) }, accentBadge)
 
 titleLabel = make("TextLabel", {
 	BackgroundTransparency = 1,
-	Position = UDim2.fromOffset(32, 7),
-	Size = UDim2.new(0, 184, 0, 20),
+	Position = UDim2.fromOffset(28, 8),
+	Size = UDim2.new(0, 195, 0, 20),
 	Font = Enum.Font.GothamBold,
-	Text = "BLACKGLASS  //  V3.2",
+	Text = "BLACKGLASS  //  V3.3",
 	TextColor3 = Color3.fromRGB(248, 250, 252),
 	TextSize = 13,
 	TextXAlignment = Enum.TextXAlignment.Left,
@@ -1601,10 +1719,10 @@ titleLabel = make("TextLabel", {
 
 subtitleLabel = make("TextLabel", {
 	BackgroundTransparency = 1,
-	Position = UDim2.fromOffset(32, 27),
-	Size = UDim2.new(0, 184, 0, 16),
+	Position = UDim2.fromOffset(28, 28),
+	Size = UDim2.new(0, 195, 0, 16),
 	Font = Enum.Font.Code,
-	Text = "MOVEMENT  •  V3.2",
+	Text = "MOVEMENT  •  TP ORBIT & FLING",
 	TextColor3 = Color3.fromRGB(100, 116, 139),
 	TextSize = 9,
 	TextXAlignment = Enum.TextXAlignment.Left,
@@ -1612,7 +1730,7 @@ subtitleLabel = make("TextLabel", {
 
 local function makeChip(xOffset, width, text, textColor)
 	local chip = make("TextLabel", {
-		BackgroundColor3 = Color3.fromRGB(10, 14, 22),
+		BackgroundColor3 = Color3.fromRGB(9, 12, 19),
 		Position = UDim2.new(0, xOffset, 0.5, -12),
 		Size = UDim2.fromOffset(width, 24),
 		Font = Enum.Font.Code,
@@ -1621,24 +1739,24 @@ local function makeChip(xOffset, width, text, textColor)
 		TextSize = 10,
 		BorderSizePixel = 0,
 	}, titleBar)
-	make("UICorner", { CornerRadius = UDim.new(0, 6) }, chip)
-	make("UIStroke", { Color = Color3.fromRGB(30, 41, 59), Thickness = 1 }, chip)
+	make("UICorner", { CornerRadius = UDim.new(0, 7) }, chip)
+	make("UIStroke", { Color = Color3.fromRGB(28, 37, 54), Thickness = 1 }, chip)
 	return chip
 end
 
-activeChipLabel = makeChip(220, 72, "ACT: 0", accent().Text)
-speedChipLabel = makeChip(298, 82, "SPD: 64", Color3.fromRGB(125, 211, 252))
+activeChipLabel = makeChip(226, 72, "ACT: 0", accent().Text)
+speedChipLabel = makeChip(304, 82, "SPD: 64", Color3.fromRGB(125, 211, 252))
 bypassBadgeLabel = makeChip(
-	386,
-	116,
+	392,
+	120,
 	hasHookMetamethod and "SHIELD: STANDBY" or "SHIELD: BASIC",
 	hasHookMetamethod and Color3.fromRGB(52, 211, 153) or Color3.fromRGB(251, 191, 36)
 )
 
 statusLabel = make("TextLabel", {
 	BackgroundTransparency = 1,
-	Position = UDim2.new(1, -188, 0, 0),
-	Size = UDim2.fromOffset(74, 54),
+	Position = UDim2.new(1, -192, 0, 0),
+	Size = UDim2.fromOffset(76, 56),
 	Font = Enum.Font.Code,
 	Text = "FPS:60",
 	TextColor3 = Color3.fromRGB(148, 163, 184),
@@ -1648,27 +1766,27 @@ statusLabel = make("TextLabel", {
 
 local minButton = make("TextButton", {
 	Size = UDim2.fromOffset(28, 28),
-	Position = UDim2.new(1, -108, 0.5, -14),
-	BackgroundColor3 = Color3.fromRGB(26, 36, 52),
+	Position = UDim2.new(1, -110, 0.5, -14),
+	BackgroundColor3 = Color3.fromRGB(22, 30, 45),
 	Text = "-",
 	TextColor3 = Color3.fromRGB(226, 232, 240),
 	TextSize = 16,
 	Font = Enum.Font.GothamBold,
 	BorderSizePixel = 0,
 }, titleBar)
-make("UICorner", { CornerRadius = UDim.new(0, 6) }, minButton)
+make("UICorner", { CornerRadius = UDim.new(0, 7) }, minButton)
 
 local panicButton = make("TextButton", {
-	Size = UDim2.fromOffset(36, 28),
-	Position = UDim2.new(1, -74, 0.5, -14),
-	BackgroundColor3 = Color3.fromRGB(26, 36, 52),
+	Size = UDim2.fromOffset(38, 28),
+	Position = UDim2.new(1, -76, 0.5, -14),
+	BackgroundColor3 = Color3.fromRGB(22, 30, 45),
 	Text = "OFF",
 	TextColor3 = Color3.fromRGB(251, 191, 36),
 	TextSize = 10,
 	Font = Enum.Font.GothamBold,
 	BorderSizePixel = 0,
 }, titleBar)
-make("UICorner", { CornerRadius = UDim.new(0, 6) }, panicButton)
+make("UICorner", { CornerRadius = UDim.new(0, 7) }, panicButton)
 
 local closeButton = make("TextButton", {
 	Size = UDim2.fromOffset(28, 28),
@@ -1680,24 +1798,24 @@ local closeButton = make("TextButton", {
 	Font = Enum.Font.GothamBold,
 	BorderSizePixel = 0,
 }, titleBar)
-make("UICorner", { CornerRadius = UDim.new(0, 6) }, closeButton)
+make("UICorner", { CornerRadius = UDim.new(0, 7) }, closeButton)
 
 bodyRow = make("Frame", {
 	Name = randomTag(),
-	Position = UDim2.fromOffset(12, 64),
-	Size = UDim2.new(1, -24, 1, -76),
+	Position = UDim2.fromOffset(12, 66),
+	Size = UDim2.new(1, -24, 1, -78),
 	BackgroundTransparency = 1,
 	BorderSizePixel = 0,
 }, main)
 
 local sidebar = make("Frame", {
 	Position = UDim2.fromOffset(0, 0),
-	Size = UDim2.new(0, 174, 1, 0),
-	BackgroundColor3 = Color3.fromRGB(12, 16, 24),
+	Size = UDim2.new(0, 178, 1, 0),
+	BackgroundColor3 = Color3.fromRGB(11, 15, 23),
 	BorderSizePixel = 0,
 }, bodyRow)
-make("UICorner", { CornerRadius = UDim.new(0, 10) }, sidebar)
-make("UIStroke", { Color = Color3.fromRGB(28, 36, 52), Thickness = 1 }, sidebar)
+make("UICorner", { CornerRadius = UDim.new(0, 11) }, sidebar)
+make("UIStroke", { Color = Color3.fromRGB(25, 34, 50), Thickness = 1 }, sidebar)
 make("UIListLayout", {
 	Padding = UDim.new(0, 6),
 	SortOrder = Enum.SortOrder.LayoutOrder,
@@ -1710,22 +1828,20 @@ make("UIPadding", {
 }, sidebar)
 
 local rightPane = make("Frame", {
-	Position = UDim2.fromOffset(184, 0),
-	Size = UDim2.new(1, -372, 1, 0),
+	Position = UDim2.fromOffset(188, 0),
+	Size = UDim2.new(1, -384, 1, 0),
 	BackgroundTransparency = 1,
 }, bodyRow)
 
--- Live telemetry & active state inspector panel on the right
 inspectorCard = make("Frame", {
 	Name = randomTag(),
-	Position = UDim2.new(1, -178, 0, 0),
-	Size = UDim2.fromOffset(178, 0),
-	BackgroundColor3 = Color3.fromRGB(12, 16, 24),
+	Position = UDim2.new(1, -186, 0, 0),
+	Size = UDim2.new(0, 186, 1, 0),
+	BackgroundColor3 = Color3.fromRGB(11, 15, 23),
 	BorderSizePixel = 0,
 }, bodyRow)
-inspectorCard.Size = UDim2.new(0, 178, 1, 0)
-make("UICorner", { CornerRadius = UDim.new(0, 10) }, inspectorCard)
-make("UIStroke", { Color = Color3.fromRGB(28, 36, 52), Thickness = 1 }, inspectorCard)
+make("UICorner", { CornerRadius = UDim.new(0, 11) }, inspectorCard)
+make("UIStroke", { Color = Color3.fromRGB(25, 34, 50), Thickness = 1 }, inspectorCard)
 
 make("TextLabel", {
 	BackgroundTransparency = 1,
@@ -1768,31 +1884,33 @@ refreshInspector = function()
 	local modsSummary = (#activeList > 0) and table.concat(activeList, "\n• ") or "none"
 
 	inspectorText.Text = string.format(
-		"CURVE : %s\nRAPID : %s (%.3fs)\nGTOOL : %s\nHELD  : %s\nPREF  : %s\nSILENT: %s\nFOV   : %d°\n\nACTIVE:\n• %s",
-		state.curveLink and "ON" or "OFF",
+		"TARGET: %s\nTP ORB: %s\nFLING : %s (%d)\nRAPID : %s (%.3fs)\nGTOOL : %s\nHELD  : %s\nPREF  : %s\nSILENT: %s\n\nACTIVE:\n• %s",
+		getSelectedPlayerName(),
+		state.orbitPlayer and "TP ON" or "OFF",
+		state.walkFling and "WALK ON" or "OFF",
+		config.WalkFlingPower or 185,
 		state.rapidFire and "ON" or "OFF",
 		tonumber(config.RapidFireDelay) or 0,
 		state.forcegtool and "ON" or "OFF",
 		heldName,
 		prefName,
 		state.silentAim and "ON" or "OFF",
-		config.AimbotFOV or 150,
 		modsSummary
 	)
 end
 
 local toolBar = make("Frame", {
 	Size = UDim2.new(1, 0, 0, 38),
-	BackgroundColor3 = Color3.fromRGB(12, 16, 24),
+	BackgroundColor3 = Color3.fromRGB(11, 15, 23),
 	BorderSizePixel = 0,
 }, rightPane)
-make("UICorner", { CornerRadius = UDim.new(0, 8) }, toolBar)
-make("UIStroke", { Color = Color3.fromRGB(28, 36, 52), Thickness = 1 }, toolBar)
+make("UICorner", { CornerRadius = UDim.new(0, 9) }, toolBar)
+make("UIStroke", { Color = Color3.fromRGB(25, 34, 50), Thickness = 1 }, toolBar)
 
 searchBox = make("TextBox", {
 	Position = UDim2.fromOffset(8, 6),
-	Size = UDim2.new(1, -238, 0, 26),
-	BackgroundColor3 = Color3.fromRGB(18, 24, 35),
+	Size = UDim2.new(1, -244, 0, 26),
+	BackgroundColor3 = Color3.fromRGB(17, 23, 35),
 	PlaceholderText = "Filter modules, toggles, sliders...",
 	PlaceholderColor3 = Color3.fromRGB(100, 116, 139),
 	Text = "",
@@ -1821,21 +1939,14 @@ local function makeQuickBtn(offsetFromRight, width, label, onClick)
 	return b
 end
 
-makeQuickBtn(-222, 66, "ESP ON", function()
-	state.playerESP = true
-	state.npcESP = true
-	updateESP()
-	refreshToggle("playerESP")
-	refreshToggle("npcESP")
+makeQuickBtn(-226, 68, "FLING ON", function()
+	state.walkFling = true
+	refreshToggle("walkFling")
 	refreshInspector()
 end)
 
-makeQuickBtn(-148, 66, "CURVE ON", function()
-	state.curveLink = true
-	state.showFOVCircle = true
-	syncFovVisual()
-	refreshToggle("curveLink")
-	refreshToggle("showFOVCircle")
+makeQuickBtn(-150, 68, "TP ORB", function()
+	setOrbitPlayer(not state.orbitPlayer)
 	refreshInspector()
 end)
 
@@ -1853,15 +1964,15 @@ end)
 local content = make("ScrollingFrame", {
 	Position = UDim2.fromOffset(0, 46),
 	Size = UDim2.new(1, 0, 1, -46),
-	BackgroundColor3 = Color3.fromRGB(12, 16, 24),
+	BackgroundColor3 = Color3.fromRGB(11, 15, 23),
 	BorderSizePixel = 0,
 	ScrollBarThickness = 4,
 	ScrollBarImageColor3 = accent().Primary,
 	CanvasSize = UDim2.fromOffset(0, 0),
 	AutomaticCanvasSize = Enum.AutomaticSize.Y,
 }, rightPane)
-make("UICorner", { CornerRadius = UDim.new(0, 10) }, content)
-make("UIStroke", { Color = Color3.fromRGB(28, 36, 52), Thickness = 1 }, content)
+make("UICorner", { CornerRadius = UDim.new(0, 11) }, content)
+make("UIStroke", { Color = Color3.fromRGB(25, 34, 50), Thickness = 1 }, content)
 make("UIListLayout", {
 	Padding = UDim.new(0, 8),
 	SortOrder = Enum.SortOrder.LayoutOrder,
@@ -1885,12 +1996,12 @@ local function refreshNavStyles()
 	for label, btn in pairs(navButtons) do
 		local selected = (label == activePage)
 		tweenProp(btn, {
-			BackgroundColor3 = selected and pal.Primary or Color3.fromRGB(19, 25, 37),
+			BackgroundColor3 = selected and pal.Primary or Color3.fromRGB(18, 24, 36),
 			TextColor3 = selected and Color3.new(1, 1, 1) or Color3.fromRGB(186, 198, 214),
 		}, 0.14)
 	end
 	if subtitleLabel then
-		subtitleLabel.Text = string.upper(activePage) .. "  •  V3.2"
+		subtitleLabel.Text = string.upper(activePage) .. "  •  TP ORBIT & FLING"
 	end
 end
 
@@ -1980,18 +2091,18 @@ end
 local function rowFrame(height)
 	local frame = make("Frame", {
 		Size = UDim2.new(1, -4, 0, height or 42),
-		BackgroundColor3 = Color3.fromRGB(18, 24, 35),
+		BackgroundColor3 = Color3.fromRGB(17, 23, 34),
 		BorderSizePixel = 0,
 	}, content)
-	make("UICorner", { CornerRadius = UDim.new(0, 7) }, frame)
-	local stroke = make("UIStroke", { Color = Color3.fromRGB(32, 41, 58), Thickness = 1 }, frame)
+	make("UICorner", { CornerRadius = UDim.new(0, 8) }, frame)
+	local stroke = make("UIStroke", { Color = Color3.fromRGB(30, 40, 56), Thickness = 1 }, frame)
 	frame.MouseEnter:Connect(function()
-		tweenProp(frame, { BackgroundColor3 = Color3.fromRGB(24, 32, 47) }, 0.12)
+		tweenProp(frame, { BackgroundColor3 = Color3.fromRGB(23, 31, 46) }, 0.12)
 		tweenProp(stroke, { Color = accent().Primary, Transparency = 0.45 }, 0.12)
 	end)
 	frame.MouseLeave:Connect(function()
-		tweenProp(frame, { BackgroundColor3 = Color3.fromRGB(18, 24, 35) }, 0.12)
-		tweenProp(stroke, { Color = Color3.fromRGB(32, 41, 58), Transparency = 0 }, 0.12)
+		tweenProp(frame, { BackgroundColor3 = Color3.fromRGB(17, 23, 34) }, 0.12)
+		tweenProp(stroke, { Color = Color3.fromRGB(30, 40, 56), Transparency = 0 }, 0.12)
 	end)
 	return frame
 end
@@ -2002,11 +2113,11 @@ local function info(text)
 	end
 	local card = make("Frame", {
 		Size = UDim2.new(1, -4, 0, 44),
-		BackgroundColor3 = Color3.fromRGB(14, 19, 29),
+		BackgroundColor3 = Color3.fromRGB(13, 18, 28),
 		BorderSizePixel = 0,
 	}, content)
-	make("UICorner", { CornerRadius = UDim.new(0, 7) }, card)
-	make("UIStroke", { Color = Color3.fromRGB(26, 34, 48), Thickness = 1 }, card)
+	make("UICorner", { CornerRadius = UDim.new(0, 8) }, card)
+	make("UIStroke", { Color = Color3.fromRGB(24, 33, 47), Thickness = 1 }, card)
 	make("TextLabel", {
 		BackgroundTransparency = 1,
 		Position = UDim2.fromOffset(10, 4),
@@ -2311,6 +2422,52 @@ local function addSlider(label, key, minimum, maximum, decimals)
 	end)
 end
 
+local function appendPlayerSelectorSection()
+	heading("SELECT PLAYER TARGET (TP ORBIT / TP / FLING)")
+	local others = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= player then
+			table.insert(others, plr)
+		end
+	end
+	table.sort(others, function(a, b)
+		return string.lower(a.Name) < string.lower(b.Name)
+	end)
+
+	addActionButton("Selected: " .. getSelectedPlayerName(), "Auto Nearest", function(btn)
+		selectedPlayerUserId = nil
+		btn.Parent:FindFirstChildOfClass("TextLabel").Text = "Selected: " .. getSelectedPlayerName()
+		updateESP()
+		refreshInspector()
+	end)
+
+	if #others == 0 then
+		info("No other players currently in server.")
+		return
+	end
+
+	for _, plr in ipairs(others) do
+		local labelStr = string.format("%s (@%s)", plr.DisplayName or plr.Name, plr.Name)
+		if matchesSearch(labelStr) then
+			local picked = (selectedPlayerUserId == plr.UserId)
+			addActionButton(
+				(picked and "★ " or "") .. labelStr,
+				picked and "Selected" or "Select",
+				function()
+					if selectedPlayerUserId == plr.UserId then
+						selectedPlayerUserId = nil
+					else
+						selectedPlayerUserId = plr.UserId
+					end
+					updateESP()
+					refreshInspector()
+					renderPage(activePage)
+				end
+			)
+		end
+	end
+end
+
 renderPage = function(name)
 	activePage = name
 	refreshNavStyles()
@@ -2379,23 +2536,61 @@ renderPage = function(name)
 			return setCharacterFly(on)
 		end)
 		addSlider("Fly speed (10–500)", "FlySpeed", 10, MAX_SPEED_CAP, 0)
-		heading("ORBIT & TELEPORT")
-		addToggle("Orbit Nearest Target", "orbitPlayer", function(on)
+		addToggle("Auto Respawn on Death", "autoRespawn")
+		heading("WALK FLING & TELEPORT ORBIT")
+		addToggle("Walk Fling (Touch / Move Fling)", "walkFling")
+		addSlider("Walk Fling power", "WalkFlingPower", 40, 600, 0)
+		addActionButton("Burst Fling Nearby Now", "Fling Now", function(btn)
+			local myRoot = rootPart()
+			local flungAny = false
+			if myRoot then
+				for _, other in ipairs(Players:GetPlayers()) do
+					if other ~= player and other.Character then
+						local oRoot = other.Character:FindFirstChild("HumanoidRootPart") or getAimPart(other.Character)
+						if oRoot and (oRoot.Position - myRoot.Position).Magnitude <= 14 then
+							triggerWalkFlingImpulse(oRoot)
+							flungAny = true
+						end
+					end
+				end
+			end
+			btn.Text = flungAny and "Flung!" or "None Near"
+			task.delay(1, function()
+				if btn and btn.Parent then
+					btn.Text = "Fling Now"
+				end
+			end)
+		end)
+		addToggle("Teleport Orbit (Direct TP Around Target)", "orbitPlayer", function(on)
 			return setOrbitPlayer(on)
 		end)
-		addSlider("Orbit radius", "OrbitRadius", 3, 60, 1)
+		addSlider("Orbit radius", "OrbitRadius", 2, 80, 1)
 		addSlider("Orbit speed", "OrbitSpeed", 0.5, 25, 1)
-		addSlider("Orbit height offset", "OrbitHeight", -10, 20, 1)
-		addActionButton("Teleport to Nearest Target", "TP Now", function()
-			local myRoot = rootPart()
-			local target = findNearestTarget(false)
-			if myRoot and target then
-				pcall(function()
-					myRoot.CFrame = target.CFrame + Vector3.new(0, 3, 3)
-				end)
-			end
+		addSlider("Orbit height offset", "OrbitHeight", -15, 30, 1)
+		addSlider("TP step interval (sec)", "OrbitStepRate", 0.015, 0.35, 3)
+		addActionButton("Teleport to Target (" .. getSelectedPlayerName() .. ")", "TP Now", function(btn)
+			local okTp = teleportToTargetOnce()
+			btn.Text = okTp and "TP'd!" or "No Target"
+			task.delay(0.8, function()
+				if btn and btn.Parent then
+					btn.Text = "TP Now"
+				end
+			end)
 		end)
-		info("Speed cap is 500. Use 'Infinite / 500 Speed Lock' or 'Shift Boost' for continuous speed enforcement.")
+		appendPlayerSelectorSection()
+		info("Teleport Orbit directly snaps/teleports your character around the selected or nearest target without flying toward them.")
+	elseif name == "Players" then
+		appendPlayerSelectorSection()
+		heading("QUICK ACTIONS ON SELECTED PLAYER")
+		addActionButton("Teleport to Selected Player", "TP Now", function()
+			teleportToTargetOnce()
+		end)
+		addToggle("Teleport Orbit Selected Player", "orbitPlayer", function(on)
+			return setOrbitPlayer(on)
+		end)
+		addToggle("Spectate Selected Player", "spectating", function(on)
+			return setSpectateNearest(on)
+		end)
 	elseif name == "Vehicle" then
 		heading("VEHICLE CONTROLS")
 		addSlider("Speed multiplier", "VehicleMultiplier", 1, 10, 1)
@@ -2471,7 +2666,7 @@ renderPage = function(name)
 			state.npcESP = on
 			updateESP()
 		end)
-		addToggle("Spectate Nearest Target", "spectating", function(on)
+		addToggle("Spectate Selected / Nearest", "spectating", function(on)
 			return setSpectateNearest(on)
 		end)
 		addToggle("Fullbright", "fullbright", function(on)
@@ -2500,7 +2695,7 @@ renderPage = function(name)
 			end)
 		end)
 		addSlider("Field of View", "FieldOfView", 40, 120, 0)
-		info("ESP shows a live highlight and overhead HP/distance tag for players and tagged TestNPC models.")
+		info("ESP highlights players and TestNPCs, marking any selected player target with ★.")
 	elseif name == "Bypass" then
 		heading("CLIENT ANTI-CHEAT & ADONIS SHIELD (OPT-IN)")
 		addToggle("Block Client Kick (player:Kick)", "acBlockKick", function(on)
@@ -2582,12 +2777,15 @@ searchBox:GetPropertyChangedSignal("Text"):Connect(function()
 end)
 
 resetAllFeatures = function()
+	selectedPlayerUserId = nil
 	state.walkSpeed = false
 	state.infiniteSpeed = false
 	state.shiftBoost = false
 	wasShiftBoosting = false
 	state.customJumpPower = false
 	state.infiniteJump = false
+	state.walkFling = false
+	state.autoRespawn = false
 	setNoclip(false)
 	setCharacterFly(false)
 	setOrbitPlayer(false)
@@ -2630,7 +2828,7 @@ end
 local function addNavButton(label)
 	local button = make("TextButton", {
 		Size = UDim2.new(1, 0, 0, 38),
-		BackgroundColor3 = Color3.fromRGB(19, 25, 37),
+		BackgroundColor3 = Color3.fromRGB(18, 24, 36),
 		Text = "  " .. label,
 		TextColor3 = Color3.fromRGB(186, 198, 214),
 		TextSize = 12,
@@ -2646,6 +2844,7 @@ local function addNavButton(label)
 end
 
 addNavButton("Movement")
+addNavButton("Players")
 addNavButton("Vehicle")
 addNavButton("Combat")
 addNavButton("Visuals")
@@ -2701,7 +2900,7 @@ minButton.MouseButton1Click:Connect(function()
 		bodyRow.Visible = not minimized
 	end
 	tweenProp(main, {
-		Size = minimized and UDim2.fromOffset(820, 54) or UDim2.fromOffset(820, 560),
+		Size = minimized and UDim2.fromOffset(860, 56) or UDim2.fromOffset(860, 580),
 	}, 0.16)
 end)
 
@@ -2766,14 +2965,21 @@ addConnection(RunService.Heartbeat:Connect(function(dt)
 	if cleanedUp or not startupReady then
 		return
 	end
+	local now = os.clock()
 
-	stepHoldRapidFire(os.clock())
+	stepHoldRapidFire(now)
+	stepWalkFling(now)
 
 	local hum = humanoid()
 	if hum then
 		enforceWalkSpeed(hum)
 		if state.customJumpPower then
 			applyJumpPower(hum)
+		end
+		if state.autoRespawn and (hum.Health <= 0 or hum:GetState() == Enum.HumanoidStateType.Dead) then
+			pcall(function()
+				hum.Health = 0
+			end)
 		end
 	end
 
@@ -2810,23 +3016,7 @@ addConnection(RunService.Heartbeat:Connect(function(dt)
 	end
 
 	if state.orbitPlayer then
-		local root = rootPart()
-		local targetPart = findNearestTarget(false)
-		if not root or not targetPart then
-			setOrbitPlayer(false)
-		else
-			if not orbitVelocity then
-				setOrbitPlayer(true)
-			end
-			if orbitVelocity then
-				orbitAngle += config.OrbitSpeed * math.max(dt, 1 / 240)
-				local desiredPos = targetPart.Position
-					+ Vector3.new(math.cos(orbitAngle) * config.OrbitRadius, config.OrbitHeight, math.sin(orbitAngle) * config.OrbitRadius)
-				local delta = desiredPos - root.Position
-				local speed = math.max(config.OrbitSpeed * config.OrbitRadius, 24)
-				orbitVelocity.VectorVelocity = delta.Magnitude > 0.25 and (delta.Unit * math.min(delta.Magnitude * 8, speed)) or Vector3.zero
-			end
-		end
+		stepDirectTeleportOrbit(dt, now)
 	end
 
 	local _, root, seat = currentVehicle()
@@ -2975,7 +3165,6 @@ setupCharacterCache(character())
 addConnection(player.CharacterAdded:Connect(function(newCharacter)
 	setupCharacterCache(newCharacter)
 	destroyFly()
-	destroyOrbit()
 	destroyVehicleFly()
 	restoreAllSeatMaxSpeeds()
 
@@ -3036,6 +3225,11 @@ end
 
 addConnection(Players.PlayerAdded:Connect(function(other)
 	bindOtherPlayer(other)
+	if activePage == "Players" then
+		task.defer(function()
+			renderPage("Players")
+		end)
+	end
 	if state.playerESP then
 		task.defer(updateESP)
 	end
@@ -3046,8 +3240,16 @@ for _, other in ipairs(Players:GetPlayers()) do
 end
 
 addConnection(Players.PlayerRemoving:Connect(function(other)
+	if selectedPlayerUserId == other.UserId then
+		selectedPlayerUserId = nil
+	end
 	if other.Character then
 		removeESP(other.Character)
+	end
+	if activePage == "Players" then
+		task.defer(function()
+			renderPage("Players")
+		end)
 	end
 end))
 
@@ -3068,6 +3270,7 @@ cleanupAll = function()
 	end
 	cleanedUp = true
 	startupReady = false
+	selectedPlayerUserId = nil
 	state.walkSpeed = false
 	state.infiniteSpeed = false
 	state.shiftBoost = false
@@ -3077,6 +3280,8 @@ cleanupAll = function()
 	state.noclip = false
 	state.characterFly = false
 	state.orbitPlayer = false
+	state.walkFling = false
+	state.autoRespawn = false
 	state.vehicleSpeed = false
 	state.vehicleFly = false
 	state.fullbright = false
@@ -3095,7 +3300,6 @@ cleanupAll = function()
 
 	restoreSpectate()
 	destroyFly()
-	destroyOrbit()
 	destroyVehicleFly()
 	restoreAllSeatMaxSpeeds()
 	restoreNoclipParts()
@@ -3144,3 +3348,4 @@ task.delay(0.35, function()
 		refreshInspector()
 	end
 end)
+```[cite: 2]
