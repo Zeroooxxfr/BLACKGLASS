@@ -1,5 +1,4 @@
--- BLACKGLASS v2.6 | Audited Startup + Safe Loops + 500 Speed Cap + Upgraded GUI
--- Safe to re-execute: cleans up any prior BLACKGLASS instance before mounting.
+-- BLACKGLASS v2.7 | Fixed FOV Visibility + Upgraded Silent Aim + Safer Adonis Guards
 
 local getGlobalEnv = (type(getgenv) == "function") and getgenv or function()
 	return _G
@@ -26,7 +25,6 @@ if not player then
 	player = Players.LocalPlayer
 end
 
--- Executor capability detection (never assumed present)
 local hasHookMetamethod = (type(hookmetamethod) == "function")
 	and (type(getnamecallmethod) == "function")
 	and (type(checkcaller) == "function")
@@ -120,7 +118,6 @@ local config = {
 	AccentPreset = "Cobalt",
 }
 
--- Hooks default to OFF at load so injection stays safe across executors/games
 local state = {
 	walkSpeed = false,
 	infiniteSpeed = false,
@@ -195,6 +192,7 @@ local cleanupAll
 local resetAllFeatures
 local renderPage
 local updateESP
+local syncFovVisual
 
 local activeHumanoid = nil
 local activeCamera = initialCamera
@@ -320,6 +318,9 @@ local function getAimPart(targetModel)
 	if not targetModel or not targetModel.Parent then
 		return nil
 	end
+	if targetModel:FindFirstChildOfClass("ForceField") then
+		return nil
+	end
 	local head = targetModel:FindFirstChild("Head")
 	if head and head:IsA("BasePart") then
 		return head
@@ -334,44 +335,60 @@ local function getAimPart(targetModel)
 end
 
 local function getFovRadiusPx(camera)
-	if not camera then
-		return 140
-	end
-	return math.max(30, (config.AimbotFOV / 180) * math.min(camera.ViewportSize.X, camera.ViewportSize.Y))
+	local cam = camera or workspace.CurrentCamera
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	local minSide = math.max(math.min(vp.X, vp.Y), 240)
+	local deg = math.clamp(config.AimbotFOV or 140, 10, 180)
+	return math.clamp((deg / 180) * minSide * 0.65, 24, minSide * 0.48)
 end
 
 local function getFovCenterPx(camera)
-	if fovCircleFrame and fovCircleFrame.Parent then
-		local absPos = fovCircleFrame.AbsolutePosition
-		local absSize = fovCircleFrame.AbsoluteSize
-		if absSize.X > 0 and absSize.Y > 0 then
-			return Vector2.new(absPos.X + absSize.X * 0.5, absPos.Y + absSize.Y * 0.5)
-		end
+	local cam = camera or workspace.CurrentCamera
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	if fovCustomPos then
+		return Vector2.new(fovCustomPos.X.Offset, fovCustomPos.Y.Offset)
 	end
-	if camera then
-		return Vector2.new(camera.ViewportSize.X * 0.5, camera.ViewportSize.Y * 0.5)
-	end
-	return Vector2.zero
+	return Vector2.new(vp.X * 0.5, vp.Y * 0.5)
 end
 
-local function evaluateModelTarget(model, myRoot, camera, maxScreenFovDeg, fovCenter, maxPx, bestPart, bestScore)
+syncFovVisual = function()
+	if not fovCircleFrame then
+		return
+	end
+	local cam = workspace.CurrentCamera
+	local radius = getFovRadiusPx(cam)
+	local center = getFovCenterPx(cam)
+	fovCircleFrame.Visible = state.showFOVCircle == true
+	fovCircleFrame.Active = state.dragFOVCircle == true
+	fovCircleFrame.Size = UDim2.fromOffset(radius * 2, radius * 2)
+	fovCircleFrame.Position = UDim2.fromOffset(center.X, center.Y)
+	if fovDragHandle then
+		fovDragHandle.Visible = state.showFOVCircle and state.dragFOVCircle
+	end
+end
+
+local function evaluateModelTarget(model, myRoot, camera, useFovFilter, fovCenter, maxPx, bestPart, bestScore)
 	if not model or model == character() then
 		return bestPart, bestScore
 	end
 	local hum = model:FindFirstChildOfClass("Humanoid")
 	local aimPart = getAimPart(model)
 	local alive = (not hum) or (hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Dead)
-	if alive and aimPart then
-		if maxScreenFovDeg and camera then
+	if alive and aimPart and myRoot then
+		local worldDist = (aimPart.Position - myRoot.Position).Magnitude
+		if useFovFilter and camera then
 			local screenPos, onScreen = camera:WorldToViewportPoint(aimPart.Position)
 			if onScreen and screenPos.Z > 0 then
 				local pxDist = (Vector2.new(screenPos.X, screenPos.Y) - fovCenter).Magnitude
-				if pxDist <= maxPx and pxDist < bestScore then
-					return aimPart, pxDist
+				if pxDist <= maxPx then
+					-- Prioritize closest to FOV center, with slight world-distance tie-breaker
+					local score = pxDist + (worldDist * 0.08)
+					if score < bestScore then
+						return aimPart, score
+					end
 				end
 			end
 		else
-			local worldDist = (aimPart.Position - myRoot.Position).Magnitude
 			if worldDist < bestScore then
 				return aimPart, worldDist
 			end
@@ -380,7 +397,7 @@ local function evaluateModelTarget(model, myRoot, camera, maxScreenFovDeg, fovCe
 	return bestPart, bestScore
 end
 
-local function findNearestTarget(maxScreenFovDeg)
+local function findNearestTarget(useFovFilter)
 	local myRoot = rootPart()
 	local camera = workspace.CurrentCamera
 	if not myRoot then
@@ -389,13 +406,13 @@ local function findNearestTarget(maxScreenFovDeg)
 
 	local bestPart = nil
 	local bestScore = math.huge
-	local fovCenter = maxScreenFovDeg and getFovCenterPx(camera) or Vector2.zero
-	local maxPx = maxScreenFovDeg and getFovRadiusPx(camera) or 0
+	local fovCenter = useFovFilter and getFovCenterPx(camera) or Vector2.zero
+	local maxPx = useFovFilter and getFovRadiusPx(camera) or 0
 
 	for _, other in ipairs(Players:GetPlayers()) do
 		if isEnemyPlayer(other) and other.Character then
 			bestPart, bestScore = evaluateModelTarget(
-				other.Character, myRoot, camera, maxScreenFovDeg, fovCenter, maxPx, bestPart, bestScore
+				other.Character, myRoot, camera, useFovFilter, fovCenter, maxPx, bestPart, bestScore
 			)
 		end
 	end
@@ -408,7 +425,7 @@ local function findNearestTarget(maxScreenFovDeg)
 			for _, tagged in ipairs(taggedList) do
 				if tagged:IsA("Model") then
 					bestPart, bestScore = evaluateModelTarget(
-						tagged, myRoot, camera, maxScreenFovDeg, fovCenter, maxPx, bestPart, bestScore
+						tagged, myRoot, camera, useFovFilter, fovCenter, maxPx, bestPart, bestScore
 					)
 				end
 			end
@@ -438,7 +455,7 @@ local function setSpectateNearest(enabled)
 		restoreSpectate()
 		return true
 	end
-	local targetPart = findNearestTarget(nil)
+	local targetPart = findNearestTarget(false)
 	local targetModel = targetPart and targetPart:FindFirstAncestorOfClass("Model")
 	local targetHum = targetModel and targetModel:FindFirstChildOfClass("Humanoid")
 	if not targetHum then
@@ -722,7 +739,6 @@ local function applyJumpPower(hum)
 	end)
 end
 
--- ESP System (Highlight + Overhead HP/Distance Tag)
 local function removeESP(model)
 	local entry = espEntries[model]
 	if entry then
@@ -904,7 +920,6 @@ local function refreshEspLabels(now)
 	end
 end
 
--- Non-blocking, chunked GC scan
 local gcScanRunning = false
 local function scanAndNeutralizeAdonisAsync(onComplete)
 	if gcScanRunning then
@@ -996,7 +1011,6 @@ local function isSuspiciousRemoteCall(remote, args)
 	return false
 end
 
--- Metamethod hooks installed lazily only when a hook-backed feature is toggled ON
 local hooksInstalled = false
 local function ensureHooksInstalled()
 	if hooksInstalled or not hasHookMetamethod then
@@ -1010,7 +1024,7 @@ local function ensureHooksInstalled()
 		if cleanedUp or not state.silentAim then
 			return nil
 		end
-		local part = findNearestTarget(config.AimbotFOV)
+		local part = findNearestTarget(true)
 		return part and part.Position or nil
 	end
 
@@ -1077,18 +1091,20 @@ local function ensureHooksInstalled()
 				return oldNamecall(self, ...)
 			end
 
-			local method = getnamecallmethod()
+			local method = tostring(getnamecallmethod() or "")
+			-- Strip trailing null-padded suffix if an executor/update appends extra bytes
+			local cleanMethod = string.match(method, "^([%a_]+)") or method
 
-			if state.acBlockKick and self == player and (method == "Kick" or method == "kick") then
+			if state.acBlockKick and self == player and (cleanMethod == "Kick" or cleanMethod == "kick") then
 				bypassStats.blockedKicks += 1
 				return nil
 			end
 
-			if state.acFilterRemotes and (method == "FireServer" or method == "InvokeServer") then
+			if state.acFilterRemotes and (cleanMethod == "FireServer" or cleanMethod == "InvokeServer") then
 				local args = { ... }
 				if isSuspiciousRemoteCall(self, args) then
 					bypassStats.blockedRemotes += 1
-					if method == "InvokeServer" then
+					if cleanMethod == "InvokeServer" then
 						return nil
 					end
 					return
@@ -1096,7 +1112,7 @@ local function ensureHooksInstalled()
 			end
 
 			if state.silentAim and self == workspace then
-				if method == "Raycast" then
+				if cleanMethod == "Raycast" then
 					local targetPos = getSilentTargetPos()
 					if targetPos then
 						local args = { ... }
@@ -1110,7 +1126,7 @@ local function ensureHooksInstalled()
 							end
 						end
 					end
-				elseif method == "FindPartOnRay" or method == "FindPartOnRayWithIgnoreList" or method == "FindPartOnRayWithWhitelist" then
+				elseif cleanMethod == "FindPartOnRay" or cleanMethod == "FindPartOnRayWithIgnoreList" or cleanMethod == "FindPartOnRayWithWhitelist" then
 					local targetPos = getSilentTargetPos()
 					if targetPos then
 						local args = { ... }
@@ -1195,6 +1211,7 @@ gui = make("ScreenGui", {
 	Name = randomTag(),
 	ResetOnSpawn = false,
 	IgnoreGuiInset = true,
+	DisplayOrder = 999,
 	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 }, guiParent)
 
@@ -1202,22 +1219,23 @@ espFolder = make("Folder", {
 	Name = randomTag(),
 }, gui)
 
--- Draggable & Dynamic FOV Circle with Center Reticle
+-- High-ZIndex FOV Circle with Center Reticle
 fovCircleFrame = make("Frame", {
 	Name = randomTag(),
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.fromScale(0.5, 0.5),
-	Size = UDim2.fromOffset(280, 280),
+	Size = UDim2.fromOffset(240, 240),
 	BackgroundColor3 = accent().Primary,
-	BackgroundTransparency = 0.94,
+	BackgroundTransparency = 0.92,
+	ZIndex = 50,
 	Active = false,
 	Visible = false,
 }, gui)
 make("UICorner", { CornerRadius = UDim.new(1, 0) }, fovCircleFrame)
 fovStroke = make("UIStroke", {
 	Color = accent().Primary,
-	Thickness = 1.8,
-	Transparency = 0.15,
+	Thickness = 2,
+	Transparency = 0.1,
 }, fovCircleFrame)
 
 fovCenterDot = make("Frame", {
@@ -1226,6 +1244,7 @@ fovCenterDot = make("Frame", {
 	Position = UDim2.fromScale(0.5, 0.5),
 	Size = UDim2.fromOffset(6, 6),
 	BackgroundColor3 = accent().Text,
+	ZIndex = 52,
 	BorderSizePixel = 0,
 }, fovCircleFrame)
 make("UICorner", { CornerRadius = UDim.new(1, 0) }, fovCenterDot)
@@ -1233,27 +1252,20 @@ make("UICorner", { CornerRadius = UDim.new(1, 0) }, fovCenterDot)
 fovDragHandle = make("TextButton", {
 	Name = randomTag(),
 	AnchorPoint = Vector2.new(0.5, 0.5),
-	Position = UDim2.new(0.5, 0, 1, 16),
+	Position = UDim2.new(0.5, 0, 1, 18),
 	Size = UDim2.fromOffset(112, 24),
 	BackgroundColor3 = Color3.fromRGB(15, 20, 31),
 	Text = "✥ DRAG FOV",
 	TextColor3 = accent().Text,
 	TextSize = 10,
 	Font = Enum.Font.GothamBold,
+	ZIndex = 55,
 	AutoButtonColor = false,
 	BorderSizePixel = 0,
 	Visible = false,
 }, fovCircleFrame)
 make("UICorner", { CornerRadius = UDim.new(1, 0) }, fovDragHandle)
 make("UIStroke", { Color = accent().Primary, Thickness = 1.1, Transparency = 0.25 }, fovDragHandle)
-
-local function syncFovDragState()
-	if not fovCircleFrame or not fovDragHandle then
-		return
-	end
-	fovCircleFrame.Active = state.dragFOVCircle
-	fovDragHandle.Visible = state.showFOVCircle and state.dragFOVCircle
-end
 
 do
 	local draggingFov = false
@@ -1298,12 +1310,12 @@ do
 	end))
 end
 
--- Main Window Shell (v2.6 Studio Glass)
 main = make("Frame", {
 	Name = randomTag(),
 	Size = UDim2.fromOffset(720, 520),
 	Position = UDim2.new(0.5, -360, 0.5, -260),
 	BackgroundColor3 = Color3.fromRGB(10, 13, 20),
+	ZIndex = 10,
 	BorderSizePixel = 0,
 }, gui)
 make("UICorner", { CornerRadius = UDim.new(0, 10) }, main)
@@ -1315,6 +1327,7 @@ local titleBar = make("Frame", {
 	Name = randomTag(),
 	Size = UDim2.new(1, 0, 0, 50),
 	BackgroundColor3 = Color3.fromRGB(16, 21, 32),
+	ZIndex = 12,
 	BorderSizePixel = 0,
 }, main)
 make("UICorner", { CornerRadius = UDim.new(0, 10) }, titleBar)
@@ -1340,7 +1353,7 @@ titleLabel = make("TextLabel", {
 	Position = UDim2.fromOffset(32, 0),
 	Size = UDim2.new(0, 175, 1, 0),
 	Font = Enum.Font.GothamBold,
-	Text = "BLACKGLASS  //  V2.6",
+	Text = "BLACKGLASS  //  V2.7",
 	TextColor3 = Color3.fromRGB(248, 250, 252),
 	TextSize = 13,
 	TextXAlignment = Enum.TextXAlignment.Left,
@@ -1500,8 +1513,7 @@ end)
 
 makeQuickBtn(-138, 62, "FOV ON", function()
 	state.showFOVCircle = true
-	fovCircleFrame.Visible = true
-	syncFovDragState()
+	syncFovVisual()
 	refreshToggle("showFOVCircle")
 end)
 
@@ -1587,6 +1599,7 @@ local function applyTheme()
 		uiScale.Scale = config.MenuScale
 	end
 	refreshNavStyles()
+	syncFovVisual()
 	updateESP()
 end
 
@@ -1778,6 +1791,8 @@ local function applyConfigSideEffects(key)
 		pcall(function()
 			workspace.CurrentCamera.FieldOfView = config.FieldOfView
 		end)
+	elseif key == "AimbotFOV" then
+		syncFovVisual()
 	elseif key == "MenuScale" and uiScale then
 		uiScale.Scale = config.MenuScale
 	end
@@ -1986,7 +2001,7 @@ renderPage = function(name)
 		addSlider("Orbit height offset", "OrbitHeight", -10, 20, 1)
 		addActionButton("Teleport to Nearest Target", "TP Now", function()
 			local myRoot = rootPart()
-			local target = findNearestTarget(nil)
+			local target = findNearestTarget(false)
 			if myRoot and target then
 				pcall(function()
 					myRoot.CFrame = target.CFrame + Vector3.new(0, 3, 3)
@@ -2014,18 +2029,15 @@ renderPage = function(name)
 		addToggle("Include TestNPC Targets", "includeTestNPCs")
 		addToggle("Show FOV Circle", "showFOVCircle", function(on)
 			state.showFOVCircle = on
-			fovCircleFrame.Visible = on
-			syncFovDragState()
+			syncFovVisual()
 		end)
 		addToggle("Drag FOV Circle (Unlock Position)", "dragFOVCircle", function(on)
 			state.dragFOVCircle = on
-			syncFovDragState()
+			syncFovVisual()
 		end)
 		addActionButton("Reset FOV Circle to Center", "Center", function()
 			fovCustomPos = nil
-			if fovCircleFrame then
-				fovCircleFrame.Position = UDim2.fromScale(0.5, 0.5)
-			end
+			syncFovVisual()
 		end)
 		addSlider("Aimbot / Silent FOV", "AimbotFOV", 15, 180, 0)
 		heading("AIM & WEAPON")
@@ -2038,7 +2050,7 @@ renderPage = function(name)
 		end)
 		addToggle("Rapid Fire (Hold LMB)", "rapidFire")
 		addSlider("Rapid fire delay (sec)", "RapidFireDelay", 0.02, 1, 2)
-		info("Enable 'Drag FOV Circle' to reposition the circle anywhere on screen; targeting locks onto the circle's center.")
+		info("Silent aim targets the closest valid enemy inside the FOV ring; keep Bypass toggles off unless needed.")
 	elseif name == "Visuals" then
 		heading("ESP & CAMERA")
 		addToggle("Player ESP (Highlight + Tag)", "playerESP", function(on)
@@ -2176,10 +2188,7 @@ resetAllFeatures = function()
 	state.npcESP = false
 	state.showFOVCircle = false
 	state.dragFOVCircle = false
-	if fovCircleFrame then
-		fovCircleFrame.Visible = false
-	end
-	syncFovDragState()
+	syncFovVisual()
 	state.cameraAimbot = false
 	state.silentAim = false
 	state.rapidFire = false
@@ -2231,7 +2240,6 @@ addNavButton("Settings")
 renderPage("Movement")
 applyTheme()
 
--- Drag window by its title bar
 do
 	local dragging = false
 	local dragInput
@@ -2382,7 +2390,7 @@ addConnection(RunService.Heartbeat:Connect(function(dt)
 
 	if state.orbitPlayer then
 		local root = rootPart()
-		local targetPart = findNearestTarget(nil)
+		local targetPart = findNearestTarget(false)
 		if not root or not targetPart then
 			setOrbitPlayer(false)
 		else
@@ -2487,14 +2495,11 @@ addConnection(RunService.RenderStepped:Connect(function(dt)
 		end
 	end
 
-	if fovCircleFrame and fovCircleFrame.Visible and camera then
-		local diameter = getFovRadiusPx(camera) * 2
-		fovCircleFrame.Size = UDim2.fromOffset(diameter, diameter)
-		fovCircleFrame.Position = fovCustomPos or UDim2.fromScale(0.5, 0.5)
-
+	if fovCircleFrame and fovCircleFrame.Visible then
+		syncFovVisual()
 		if (state.cameraAimbot or state.silentAim) and (now - lastFovCheckTick >= 0.065) then
 			lastFovCheckTick = now
-			fovHasTarget = findNearestTarget(config.AimbotFOV) ~= nil
+			fovHasTarget = findNearestTarget(true) ~= nil
 		elseif not state.cameraAimbot and not state.silentAim then
 			fovHasTarget = false
 		end
@@ -2513,7 +2518,7 @@ addConnection(RunService.RenderStepped:Connect(function(dt)
 	if not camera then
 		return
 	end
-	local targetPart = findNearestTarget(config.AimbotFOV)
+	local targetPart = findNearestTarget(true)
 	if not targetPart then
 		return
 	end
