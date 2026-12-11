@@ -1,4 +1,4 @@
--- BLACKGLASS v2.5 | Major GUI Upgrade + Working ESP + 500 Speed Cap
+-- BLACKGLASS v2.6 | Audited Startup + Safe Loops + 500 Speed Cap + Upgraded GUI
 -- Safe to re-execute: cleans up any prior BLACKGLASS instance before mounting.
 
 local getGlobalEnv = (type(getgenv) == "function") and getgenv or function()
@@ -26,7 +26,7 @@ if not player then
 	player = Players.LocalPlayer
 end
 
--- Executor capability detection
+-- Executor capability detection (never assumed present)
 local hasHookMetamethod = (type(hookmetamethod) == "function")
 	and (type(getnamecallmethod) == "function")
 	and (type(checkcaller) == "function")
@@ -36,27 +36,37 @@ local hasGetHui = (type(gethui) == "function")
 
 local function wrapClosure(fn)
 	if hasNewCClosure then
-		return newcclosure(fn)
+		local ok, wrapped = pcall(newcclosure, fn)
+		if ok and type(wrapped) == "function" then
+			return wrapped
+		end
 	end
 	return fn
 end
 
 local function randomTag()
-	return "UI_" .. string.sub(HttpService:GenerateGUID(false), 1, 8)
+	local ok, guid = pcall(function()
+		return HttpService:GenerateGUID(false)
+	end)
+	if ok and type(guid) == "string" and #guid >= 8 then
+		return "BG_" .. string.sub(guid, 1, 8)
+	end
+	return "BG_" .. tostring(math.random(10000000, 99999999))
 end
 
-local function tweenProp(inst, goals, time, style, dir)
+local function tweenProp(inst, goals, duration, style, dir)
 	if not inst or not inst.Parent then
 		return
 	end
-	local info = TweenInfo.new(
-		time or 0.15,
-		style or Enum.EasingStyle.Quad,
-		dir or Enum.EasingDirection.Out
-	)
-	local tw = TweenService:Create(inst, info, goals)
-	tw:Play()
-	return tw
+	pcall(function()
+		local info = TweenInfo.new(
+			duration or 0.14,
+			style or Enum.EasingStyle.Quad,
+			dir or Enum.EasingDirection.Out
+		)
+		local tw = TweenService:Create(inst, info, goals)
+		tw:Play()
+	end)
 end
 
 local ACCENT_PRESETS = {
@@ -87,6 +97,9 @@ local ACCENT_PRESETS = {
 }
 
 local MAX_SPEED_CAP = 500
+local DEFAULT_WALK_SPEED = 16
+local DEFAULT_JUMP_POWER = 50
+local DEFAULT_JUMP_HEIGHT = 7.2
 
 local config = {
 	WalkSpeed = 64,
@@ -107,10 +120,7 @@ local config = {
 	AccentPreset = "Cobalt",
 }
 
-local DEFAULT_WALK_SPEED = 16
-local DEFAULT_JUMP_POWER = 50
-local DEFAULT_JUMP_HEIGHT = 7.2
-
+-- Hooks default to OFF at load so injection stays safe across executors/games
 local state = {
 	walkSpeed = false,
 	infiniteSpeed = false,
@@ -135,7 +145,7 @@ local state = {
 	rapidFire = false,
 	spectating = false,
 	acPropertySpoof = false,
-	acBlockKick = true,
+	acBlockKick = false,
 	acFilterRemotes = false,
 }
 
@@ -156,6 +166,7 @@ local initialCamera = workspace.CurrentCamera
 local oldFOV = initialCamera and initialCamera.FieldOfView or 70
 
 local cleanedUp = false
+local startupReady = false
 local gui, espFolder
 local fovCircleFrame, fovStroke, fovCenterDot, fovDragHandle
 local fovCustomPos = nil
@@ -178,15 +189,19 @@ local seatBaseMaxSpeed = {}
 local cachedCharParts = {}
 local savedPartCollide = {}
 local toggleUpdaters = {}
-local espEntries = {} -- [model] = { highlight = Highlight, billboard = BillboardGui, label = TextLabel, color = Color3 }
+local espEntries = {}
 local connections = {}
 local cleanupAll
 local resetAllFeatures
 local renderPage
+local updateESP
 
 local activeHumanoid = nil
 local activeCamera = initialCamera
-local activeMouse = player:GetMouse()
+local activeMouse = nil
+pcall(function()
+	activeMouse = player:GetMouse()
+end)
 
 local function accent()
 	return ACCENT_PRESETS[config.AccentPreset] or ACCENT_PRESETS.Cobalt
@@ -202,7 +217,7 @@ end
 local function refreshToggle(key)
 	local fn = toggleUpdaters[key]
 	if fn then
-		fn()
+		pcall(fn)
 	end
 end
 
@@ -386,11 +401,16 @@ local function findNearestTarget(maxScreenFovDeg)
 	end
 
 	if state.includeTestNPCs then
-		for _, tagged in ipairs(CollectionService:GetTagged("TestNPC")) do
-			if tagged:IsA("Model") then
-				bestPart, bestScore = evaluateModelTarget(
-					tagged, myRoot, camera, maxScreenFovDeg, fovCenter, maxPx, bestPart, bestScore
-				)
+		local okTags, taggedList = pcall(function()
+			return CollectionService:GetTagged("TestNPC")
+		end)
+		if okTags and type(taggedList) == "table" then
+			for _, tagged in ipairs(taggedList) do
+				if tagged:IsA("Model") then
+					bestPart, bestScore = evaluateModelTarget(
+						tagged, myRoot, camera, maxScreenFovDeg, fovCenter, maxPx, bestPart, bestScore
+					)
+				end
 			end
 		end
 	end
@@ -404,7 +424,9 @@ local function restoreSpectate()
 	local camera = workspace.CurrentCamera
 	local hum = humanoid()
 	if camera and hum then
-		camera.CameraSubject = hum
+		pcall(function()
+			camera.CameraSubject = hum
+		end)
 	end
 end
 
@@ -423,7 +445,9 @@ local function setSpectateNearest(enabled)
 		restoreSpectate()
 		return false
 	end
-	camera.CameraSubject = targetHum
+	pcall(function()
+		camera.CameraSubject = targetHum
+	end)
 	return true
 end
 
@@ -452,7 +476,9 @@ local function destroyFly()
 	flyVelocity, flyAttachment = nil, nil
 	local hum = humanoid()
 	if hum and hum.Parent and hum.PlatformStand then
-		hum.PlatformStand = false
+		pcall(function()
+			hum.PlatformStand = false
+		end)
 	end
 end
 
@@ -531,7 +557,9 @@ local function setCharacterFly(enabled)
 		return false
 	end
 
-	hum.PlatformStand = true
+	pcall(function()
+		hum.PlatformStand = true
+	end)
 
 	flyAttachment = Instance.new("Attachment")
 	flyAttachment.Name = randomTag()
@@ -649,7 +677,9 @@ local function applyNoclipStep()
 				savedPartCollide[part] = part.CanCollide
 			end
 			if part.CanCollide then
-				part.CanCollide = false
+				pcall(function()
+					part.CanCollide = false
+				end)
 			end
 		end
 	end
@@ -692,7 +722,7 @@ local function applyJumpPower(hum)
 	end)
 end
 
--- Working ESP System (Highlight + Overhead Tag with HP & Distance)
+-- ESP System (Highlight + Overhead HP/Distance Tag)
 local function removeESP(model)
 	local entry = espEntries[model]
 	if entry then
@@ -722,7 +752,7 @@ local function getEspAdornee(model)
 end
 
 local function ensureEspEntry(model, displayName, fillColor)
-	if not model or not model.Parent or model == character() or not espFolder then
+	if not model or not model.Parent or model == character() or not espFolder or not espFolder.Parent then
 		return
 	end
 	local adornee = getEspAdornee(model)
@@ -799,8 +829,8 @@ local function ensureEspEntry(model, displayName, fillColor)
 	end
 end
 
-local function updateESP()
-	if cleanedUp then
+updateESP = function()
+	if cleanedUp or not startupReady then
 		return
 	end
 
@@ -821,14 +851,19 @@ local function updateESP()
 		end
 	end
 	if state.npcESP then
-		for _, tagged in ipairs(CollectionService:GetTagged("TestNPC")) do
-			if tagged:IsA("Model") and tagged ~= character() and not validTargets[tagged] then
-				local hum = tagged:FindFirstChildOfClass("Humanoid")
-				if not hum or hum.Health > 0 then
-					validTargets[tagged] = {
-						name = tagged.Name or "TestNPC",
-						color = accent().Text,
-					}
+		local okTags, taggedList = pcall(function()
+			return CollectionService:GetTagged("TestNPC")
+		end)
+		if okTags and type(taggedList) == "table" then
+			for _, tagged in ipairs(taggedList) do
+				if tagged:IsA("Model") and tagged ~= character() and not validTargets[tagged] then
+					local hum = tagged:FindFirstChildOfClass("Humanoid")
+					if not hum or hum.Health > 0 then
+						validTargets[tagged] = {
+							name = tagged.Name or "TestNPC",
+							color = accent().Text,
+						}
+					end
 				end
 			end
 		end
@@ -938,7 +973,10 @@ local SUSPICIOUS_REMOTE_TOKENS = {
 }
 
 local function isSuspiciousRemoteCall(remote, args)
-	local nameLower = string.lower(remote.Name)
+	if not remote or typeof(remote) ~= "Instance" then
+		return false
+	end
+	local nameLower = string.lower(tostring(remote.Name))
 	for _, token in ipairs(SUSPICIOUS_REMOTE_TOKENS) do
 		if string.find(nameLower, token, 1, true) then
 			return true
@@ -958,8 +996,13 @@ local function isSuspiciousRemoteCall(remote, args)
 	return false
 end
 
--- Ultra-lightweight Metamethod Hooks
-if hasHookMetamethod then
+-- Metamethod hooks installed lazily only when a hook-backed feature is toggled ON
+local hooksInstalled = false
+local function ensureHooksInstalled()
+	if hooksInstalled or not hasHookMetamethod then
+		return hooksInstalled
+	end
+
 	local oldIndex
 	local oldNamecall
 
@@ -971,7 +1014,7 @@ if hasHookMetamethod then
 		return part and part.Position or nil
 	end
 
-	pcall(function()
+	local okIdx = pcall(function()
 		oldIndex = hookmetamethod(game, "__index", wrapClosure(function(self, key)
 			if cleanedUp or (not state.acPropertySpoof and not state.silentAim) or checkcaller() then
 				return oldIndex(self, key)
@@ -1004,7 +1047,7 @@ if hasHookMetamethod then
 				end
 			end
 
-			if state.silentAim and self == activeMouse then
+			if state.silentAim and activeMouse and self == activeMouse then
 				if key == "Hit" or key == "hit" then
 					local targetPos = getSilentTargetPos()
 					if targetPos then
@@ -1028,7 +1071,7 @@ if hasHookMetamethod then
 		end))
 	end)
 
-	pcall(function()
+	local okNc = pcall(function()
 		oldNamecall = hookmetamethod(game, "__namecall", wrapClosure(function(self, ...)
 			if cleanedUp or (not state.acBlockKick and not state.acFilterRemotes and not state.silentAim) or checkcaller() then
 				return oldNamecall(self, ...)
@@ -1087,6 +1130,9 @@ if hasHookMetamethod then
 			return oldNamecall(self, ...)
 		end))
 	end)
+
+	hooksInstalled = (okIdx and okNc)
+	return hooksInstalled
 end
 
 local function make(className, properties, parent)
@@ -1111,7 +1157,7 @@ end
 local function resolveGuiParent()
 	if hasGetHui then
 		local okHui, hui = pcall(gethui)
-		if okHui and hui then
+		if okHui and typeof(hui) == "Instance" then
 			return hui, "gethui"
 		end
 	end
@@ -1133,8 +1179,10 @@ local function resolveGuiParent()
 		task.spawn(function()
 			local pg = player:WaitForChild("PlayerGui", 15)
 			if pg and not cleanedUp and gui and gui.Parent == fallback then
-				gui.Parent = pg
-				fallback:Destroy()
+				pcall(function()
+					gui.Parent = pg
+					fallback:Destroy()
+				end)
 			end
 		end)
 	end
@@ -1250,7 +1298,7 @@ do
 	end))
 end
 
--- Main Window Shell (v2.5 Studio Glass)
+-- Main Window Shell (v2.6 Studio Glass)
 main = make("Frame", {
 	Name = randomTag(),
 	Size = UDim2.fromOffset(720, 520),
@@ -1292,7 +1340,7 @@ titleLabel = make("TextLabel", {
 	Position = UDim2.fromOffset(32, 0),
 	Size = UDim2.new(0, 175, 1, 0),
 	Font = Enum.Font.GothamBold,
-	Text = "BLACKGLASS  //  V2.5",
+	Text = "BLACKGLASS  //  V2.6",
 	TextColor3 = Color3.fromRGB(248, 250, 252),
 	TextSize = 13,
 	TextXAlignment = Enum.TextXAlignment.Left,
@@ -1319,7 +1367,7 @@ speedChipLabel = makeChip(290, 84, "SPD: 64", Color3.fromRGB(125, 211, 252))
 bypassBadgeLabel = makeChip(
 	380,
 	112,
-	hasHookMetamethod and "SHIELD: READY" or "SHIELD: BASIC",
+	hasHookMetamethod and "SHIELD: STANDBY" or "SHIELD: BASIC",
 	hasHookMetamethod and Color3.fromRGB(52, 211, 153) or Color3.fromRGB(251, 191, 36)
 )
 
@@ -1727,7 +1775,9 @@ local function applyConfigSideEffects(key)
 			applyVehicleSpeed(seat)
 		end
 	elseif key == "FieldOfView" and state.customFOV and workspace.CurrentCamera then
-		workspace.CurrentCamera.FieldOfView = config.FieldOfView
+		pcall(function()
+			workspace.CurrentCamera.FieldOfView = config.FieldOfView
+		end)
 	elseif key == "MenuScale" and uiScale then
 		uiScale.Scale = config.MenuScale
 	end
@@ -1875,7 +1925,9 @@ renderPage = function(name)
 			if on or state.infiniteSpeed then
 				enforceWalkSpeed(hum)
 			else
-				hum.WalkSpeed = DEFAULT_WALK_SPEED
+				pcall(function()
+					hum.WalkSpeed = DEFAULT_WALK_SPEED
+				end)
 			end
 		end)
 		addToggle("Infinite / 500 Speed Lock", "infiniteSpeed", function(on)
@@ -1889,7 +1941,9 @@ renderPage = function(name)
 				refreshToggle("walkSpeed")
 				enforceWalkSpeed(hum)
 			elseif not state.walkSpeed then
-				hum.WalkSpeed = DEFAULT_WALK_SPEED
+				pcall(function()
+					hum.WalkSpeed = DEFAULT_WALK_SPEED
+				end)
 			end
 		end)
 		addSlider("WalkSpeed value (16–500)", "WalkSpeed", 16, MAX_SPEED_CAP, 0)
@@ -1898,7 +1952,9 @@ renderPage = function(name)
 				wasShiftBoosting = false
 				local hum = humanoid()
 				if hum then
-					hum.WalkSpeed = (state.walkSpeed or state.infiniteSpeed) and config.WalkSpeed or DEFAULT_WALK_SPEED
+					pcall(function()
+						hum.WalkSpeed = (state.walkSpeed or state.infiniteSpeed) and config.WalkSpeed or DEFAULT_WALK_SPEED
+					end)
 				end
 			end
 		end)
@@ -1976,7 +2032,7 @@ renderPage = function(name)
 		addToggle("Camera Aimbot (Hold RMB)", "cameraAimbot")
 		addSlider("Aimbot smoothness", "AimbotSmoothness", 0.05, 1, 2)
 		addToggle("Silent Aim (Mouse/Raycast)", "silentAim", function(on)
-			if on and not hasHookMetamethod then
+			if on and not ensureHooksInstalled() then
 				return false
 			end
 		end)
@@ -1998,10 +2054,12 @@ renderPage = function(name)
 		end)
 		addToggle("Fullbright", "fullbright", function(on)
 			if on then
-				Lighting.Brightness = 3
-				Lighting.ClockTime = 14
-				Lighting.FogEnd = 100000
-				Lighting.GlobalShadows = false
+				pcall(function()
+					Lighting.Brightness = 3
+					Lighting.ClockTime = 14
+					Lighting.FogEnd = 100000
+					Lighting.GlobalShadows = false
+				end)
 			else
 				for property, value in pairs(oldLighting) do
 					pcall(function()
@@ -2015,24 +2073,26 @@ renderPage = function(name)
 			if not camera then
 				return false
 			end
-			camera.FieldOfView = on and config.FieldOfView or oldFOV
+			pcall(function()
+				camera.FieldOfView = on and config.FieldOfView or oldFOV
+			end)
 		end)
 		addSlider("Field of View", "FieldOfView", 40, 120, 0)
 		info("ESP shows a live highlight and overhead HP/distance tag for players and tagged TestNPC models.")
 	elseif name == "Bypass" then
-		heading("CLIENT ANTI-CHEAT & ADONIS SHIELD")
+		heading("CLIENT ANTI-CHEAT & ADONIS SHIELD (OPT-IN)")
 		addToggle("Block Client Kick (player:Kick)", "acBlockKick", function(on)
-			if on and not hasHookMetamethod then
+			if on and not ensureHooksInstalled() then
 				return false
 			end
 		end)
 		addToggle("Property Spoof (WalkSpeed/Jump/Noclip/FOV)", "acPropertySpoof", function(on)
-			if on and not hasHookMetamethod then
+			if on and not ensureHooksInstalled() then
 				return false
 			end
 		end)
 		addToggle("Filter AC Detection Remotes", "acFilterRemotes", function(on)
-			if on and not hasHookMetamethod then
+			if on and not ensureHooksInstalled() then
 				return false
 			end
 		end)
@@ -2124,7 +2184,9 @@ resetAllFeatures = function()
 	state.silentAim = false
 	state.rapidFire = false
 	if humanoid() then
-		humanoid().WalkSpeed = DEFAULT_WALK_SPEED
+		pcall(function()
+			humanoid().WalkSpeed = DEFAULT_WALK_SPEED
+		end)
 	end
 	if state.fullbright then
 		state.fullbright = false
@@ -2244,7 +2306,9 @@ addConnection(UserInputService.InputBegan:Connect(function(input, processed)
 	if input.KeyCode == Enum.KeyCode.Space and state.infiniteJump then
 		local hum = humanoid()
 		if hum and hum:GetState() ~= Enum.HumanoidStateType.Dead then
-			hum:ChangeState(Enum.HumanoidStateType.Jumping)
+			pcall(function()
+				hum:ChangeState(Enum.HumanoidStateType.Jumping)
+			end)
 		end
 	end
 end))
@@ -2253,12 +2317,17 @@ addConnection(UserInputService.JumpRequest:Connect(function()
 	if state.infiniteJump then
 		local hum = humanoid()
 		if hum and hum:GetState() ~= Enum.HumanoidStateType.Dead then
-			hum:ChangeState(Enum.HumanoidStateType.Jumping)
+			pcall(function()
+				hum:ChangeState(Enum.HumanoidStateType.Jumping)
+			end)
 		end
 	end
 end))
 
 addConnection(RunService.Stepped:Connect(function()
+	if cleanedUp or not startupReady then
+		return
+	end
 	if state.noclip then
 		applyNoclipStep()
 	end
@@ -2268,6 +2337,9 @@ addConnection(RunService.Stepped:Connect(function()
 end))
 
 addConnection(RunService.Heartbeat:Connect(function(dt)
+	if cleanedUp or not startupReady then
+		return
+	end
 	local hum = humanoid()
 	if hum then
 		enforceWalkSpeed(hum)
@@ -2386,6 +2458,9 @@ addConnection(RunService.Heartbeat:Connect(function(dt)
 end))
 
 addConnection(RunService.RenderStepped:Connect(function(dt)
+	if cleanedUp or not startupReady then
+		return
+	end
 	local now = os.clock()
 	local camera = workspace.CurrentCamera
 	activeCamera = camera
@@ -2406,11 +2481,9 @@ addConnection(RunService.RenderStepped:Connect(function(dt)
 			local dispSpeed = getTargetWalkSpeed() or config.WalkSpeed
 			speedChipLabel.Text = string.format("SPD: %d", dispSpeed)
 		end
-		if bypassBadgeLabel then
+		if bypassBadgeLabel and hooksInstalled then
 			local totalBlocked = bypassStats.blockedKicks + bypassStats.blockedRemotes + bypassStats.neutralizedFuncs
-			if totalBlocked > 0 then
-				bypassBadgeLabel.Text = string.format("SHIELD: %d BLK", totalBlocked)
-			end
+			bypassBadgeLabel.Text = totalBlocked > 0 and string.format("SHIELD: %d BLK", totalBlocked) or "SHIELD: ACTIVE"
 		end
 	end
 
@@ -2444,10 +2517,12 @@ addConnection(RunService.RenderStepped:Connect(function(dt)
 	if not targetPart then
 		return
 	end
-	local camPos = camera.CFrame.Position
-	local goal = CFrame.lookAt(camPos, targetPart.Position)
-	local alpha = math.clamp(config.AimbotSmoothness, 0.05, 1)
-	camera.CFrame = camera.CFrame:Lerp(goal, alpha)
+	pcall(function()
+		local camPos = camera.CFrame.Position
+		local goal = CFrame.lookAt(camPos, targetPart.Position)
+		local alpha = math.clamp(config.AimbotSmoothness, 0.05, 1)
+		camera.CFrame = camera.CFrame:Lerp(goal, alpha)
+	end)
 end))
 
 local function setupCharacterCache(charModel)
@@ -2475,7 +2550,7 @@ addConnection(player.CharacterAdded:Connect(function(newCharacter)
 	destroyVehicleFly()
 	restoreAllSeatMaxSpeeds()
 
-	local hum = newCharacter:WaitForChild("Humanoid", 5)
+	local hum = newCharacter:FindFirstChildOfClass("Humanoid") or newCharacter:WaitForChild("Humanoid", 5)
 	if hum and hum:IsA("Humanoid") then
 		activeHumanoid = hum
 		enforceWalkSpeed(hum)
@@ -2483,7 +2558,9 @@ addConnection(player.CharacterAdded:Connect(function(newCharacter)
 			applyJumpPower(hum)
 		end
 		if not state.spectating and workspace.CurrentCamera then
-			workspace.CurrentCamera.CameraSubject = hum
+			pcall(function()
+				workspace.CurrentCamera.CameraSubject = hum
+			end)
 		end
 	end
 
@@ -2545,20 +2622,23 @@ addConnection(Players.PlayerRemoving:Connect(function(other)
 	end
 end))
 
-addConnection(CollectionService:GetInstanceAddedSignal("TestNPC"):Connect(function()
-	if state.npcESP then
-		task.defer(updateESP)
-	end
-end))
-addConnection(CollectionService:GetInstanceRemovedSignal("TestNPC"):Connect(function(instance)
-	removeESP(instance)
-end))
+pcall(function()
+	addConnection(CollectionService:GetInstanceAddedSignal("TestNPC"):Connect(function()
+		if state.npcESP then
+			task.defer(updateESP)
+		end
+	end))
+	addConnection(CollectionService:GetInstanceRemovedSignal("TestNPC"):Connect(function(instance)
+		removeESP(instance)
+	end))
+end)
 
 cleanupAll = function()
 	if cleanedUp then
 		return
 	end
 	cleanedUp = true
+	startupReady = false
 	state.walkSpeed = false
 	state.infiniteSpeed = false
 	state.shiftBoost = false
@@ -2626,4 +2706,10 @@ globalEnv.BLACKGLASS_CLEANUP = cleanupAll
 
 gui.Destroying:Connect(function()
 	cleanupAll()
+end)
+
+task.delay(0.35, function()
+	if not cleanedUp then
+		startupReady = true
+	end
 end)
