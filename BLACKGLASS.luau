@@ -1,4 +1,4 @@
--- BLACKGLASS v2.8 | Safer Silent Aim & Rapid Fire + Fixed FOV Visibility
+-- BLACKGLASS v2.9 | Burst Rapid Fire + 10-Min Stability Cleanup + Car Fling
 
 local getGlobalEnv = (type(getgenv) == "function") and getgenv or function()
 	return _G
@@ -98,6 +98,7 @@ local MAX_SPEED_CAP = 500
 local DEFAULT_WALK_SPEED = 16
 local DEFAULT_JUMP_POWER = 50
 local DEFAULT_JUMP_HEIGHT = 7.2
+local MAX_BURST_SHOTS = 6
 
 local config = {
 	WalkSpeed = 64,
@@ -107,6 +108,7 @@ local config = {
 	OrbitSpeed = 4.5,
 	OrbitHeight = 2,
 	VehicleMultiplier = 2.0,
+	CarFlingPower = 180,
 	FlySpeed = 80,
 	VehicleFlySpeed = 120,
 	FieldOfView = 80,
@@ -176,10 +178,11 @@ local flyAttachment, flyVelocity
 local orbitAttachment, orbitVelocity
 local orbitAngle = 0
 local vehicleAttachment, vehicleVelocity
-local lastRapidFireTick = 0
+local burstActive = false
 local lastFovCheckTick = 0
 local lastStatusTick = 0
 local lastEspTextTick = 0
+local lastMaintenanceTick = 0
 local fovHasTarget = false
 local wasShiftBoosting = false
 local seatBaseMaxSpeed = {}
@@ -264,6 +267,39 @@ local function equippedTool()
 		end
 	end
 	return nil
+end
+
+-- Fires a capped burst once per left click instead of an unbounded loop
+local function triggerClickBurst()
+	if burstActive or cleanedUp or not startupReady or not state.rapidFire then
+		return
+	end
+	if UserInputService:GetFocusedTextBox() then
+		return
+	end
+	local tool = equippedTool()
+	if not tool or tool.Enabled == false then
+		return
+	end
+
+	burstActive = true
+	local stepDelay = math.clamp(config.RapidFireDelay, 0.05, 0.5)
+	task.spawn(function()
+		for _ = 1, MAX_BURST_SHOTS do
+			if cleanedUp or not state.rapidFire then
+				break
+			end
+			local currentTool = equippedTool()
+			if not currentTool or currentTool.Parent ~= character() then
+				break
+			end
+			pcall(function()
+				currentTool:Activate()
+			end)
+			task.wait(stepDelay)
+		end
+		burstActive = false
+	end)
 end
 
 local function getTargetWalkSpeed()
@@ -470,6 +506,38 @@ local function currentVehicle()
 	return model, root, seat
 end
 
+-- Applies a clamped outward + upward fling impulse to the current vehicle
+local function flingCurrentVehicle()
+	local model, root, seat = currentVehicle()
+	local targetPart = root or seat
+	if not targetPart then
+		return false
+	end
+	local cam = workspace.CurrentCamera
+	local forward = cam and Vector3.new(cam.CFrame.LookVector.X, 0, cam.CFrame.LookVector.Z) or Vector3.new(0, 0, -1)
+	if forward.Magnitude < 1e-3 then
+		forward = targetPart.CFrame.LookVector
+	end
+	forward = forward.Unit
+	local power = math.clamp(config.CarFlingPower, 40, 450)
+	local flingVel = (forward * power) + Vector3.new(0, power * 0.65, 0)
+	local spinVel = Vector3.new(
+		math.random(-25, 25),
+		math.random(-35, 35),
+		math.random(-25, 25)
+	)
+	pcall(function()
+		if model and model.PrimaryPart then
+			model.PrimaryPart.AssemblyLinearVelocity = flingVel
+			model.PrimaryPart.AssemblyAngularVelocity = spinVel
+		else
+			targetPart.AssemblyLinearVelocity = flingVel
+			targetPart.AssemblyAngularVelocity = spinVel
+		end
+	end)
+	return true
+end
+
 local function destroyFly()
 	if flyVelocity then
 		pcall(function()
@@ -668,9 +736,13 @@ local function rebuildCachedCharParts(model)
 	if not model then
 		return
 	end
+	local count = 0
 	for _, desc in ipairs(model:GetDescendants()) do
 		if desc:IsA("BasePart") then
-			table.insert(cachedCharParts, desc)
+			count += 1
+			if count <= 180 then
+				table.insert(cachedCharParts, desc)
+			end
 		end
 	end
 end
@@ -907,6 +979,25 @@ local function refreshEspLabels(now)
 				distText = string.format(" [%dm]", studs)
 			end
 			entry.label.Text = string.format("%s | %d%%%s", entry.displayName, hpPct, distText)
+		end
+	end
+end
+
+local function pruneStaleTables()
+	for seat in pairs(seatBaseMaxSpeed) do
+		if not seat or not seat.Parent then
+			seatBaseMaxSpeed[seat] = nil
+		end
+	end
+	for part in pairs(savedPartCollide) do
+		if not part or not part.Parent then
+			savedPartCollide[part] = nil
+		end
+	end
+	for i = #cachedCharParts, 1, -1 do
+		local p = cachedCharParts[i]
+		if not p or not p.Parent then
+			table.remove(cachedCharParts, i)
 		end
 	end
 end
@@ -1348,7 +1439,7 @@ titleLabel = make("TextLabel", {
 	Position = UDim2.fromOffset(32, 0),
 	Size = UDim2.new(0, 175, 1, 0),
 	Font = Enum.Font.GothamBold,
-	Text = "BLACKGLASS  //  V2.8",
+	Text = "BLACKGLASS  //  V2.9",
 	TextColor3 = Color3.fromRGB(248, 250, 252),
 	TextSize = 13,
 	TextXAlignment = Enum.TextXAlignment.Left,
@@ -2014,7 +2105,17 @@ renderPage = function(name)
 		addToggle("Vehicle Fly", "vehicleFly", function(on)
 			return setVehicleFly(on)
 		end)
-		info("Sit in a VehicleSeat first. Pure client physics; zero remotes.")
+		addSlider("Car fling power", "CarFlingPower", 40, 450, 0)
+		addActionButton("Car Fling (Current Vehicle)", "Fling Car", function(btn)
+			local okFling = flingCurrentVehicle()
+			btn.Text = okFling and "Flung!" or "No Seat"
+			task.delay(1, function()
+				if btn and btn.Parent then
+					btn.Text = "Fling Car"
+				end
+			end)
+		end)
+		info("Sit in a VehicleSeat first. Car Fling applies a single clamped impulse to prevent physics crashes.")
 	elseif name == "Combat" then
 		heading("TARGETING & FOV CIRCLE")
 		addToggle("Team Check", "teamCheck", function(on)
@@ -2043,9 +2144,9 @@ renderPage = function(name)
 				return false
 			end
 		end)
-		addToggle("Rapid Fire (Hold LMB)", "rapidFire")
-		addSlider("Rapid fire delay (sec)", "RapidFireDelay", 0.06, 1, 2)
-		info("Silent aim only redirects on LMB hold inside FOV; rapid fire keeps a safe minimum delay above 0.06s.")
+		addToggle("Rapid Fire Burst (On LMB Click)", "rapidFire")
+		addSlider("Burst shot interval (sec)", "RapidFireDelay", 0.05, 0.5, 2)
+		info("Rapid Fire fires a capped 6-shot burst once per left click; keep Silent Aim off if anti-cheat flags hooks.")
 	elseif name == "Visuals" then
 		heading("ESP & CAMERA")
 		addToggle("Player ESP (Highlight + Tag)", "playerESP", function(on)
@@ -2306,6 +2407,10 @@ addConnection(UserInputService.InputBegan:Connect(function(input, processed)
 		main.Visible = not main.Visible
 	end
 
+	if input.UserInputType == Enum.UserInputType.MouseButton1 and state.rapidFire then
+		triggerClickBurst()
+	end
+
 	if input.KeyCode == Enum.KeyCode.Space and state.infiniteJump then
 		local hum = humanoid()
 		if hum and hum:GetState() ~= Enum.HumanoidStateType.Dead then
@@ -2403,20 +2508,6 @@ addConnection(RunService.Heartbeat:Connect(function(dt)
 		end
 	end
 
-	if state.rapidFire and UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) and not UserInputService:GetFocusedTextBox() then
-		local now = os.clock()
-		local safeDelay = math.max(config.RapidFireDelay, 0.06)
-		if now - lastRapidFireTick >= safeDelay then
-			local tool = equippedTool()
-			if tool and tool.Enabled ~= false then
-				lastRapidFireTick = now
-				pcall(function()
-					tool:Activate()
-				end)
-			end
-		end
-	end
-
 	local _, root, seat = currentVehicle()
 
 	if state.vehicleSpeed then
@@ -2468,6 +2559,11 @@ addConnection(RunService.RenderStepped:Connect(function(dt)
 	local now = os.clock()
 	local camera = workspace.CurrentCamera
 	activeCamera = camera
+
+	if now - lastMaintenanceTick >= 15 then
+		lastMaintenanceTick = now
+		pruneStaleTables()
+	end
 
 	if state.playerESP or state.npcESP then
 		refreshEspLabels(now)
@@ -2534,7 +2630,7 @@ local function setupCharacterCache(charModel)
 		return
 	end
 	addConnection(charModel.DescendantAdded:Connect(function(desc)
-		if desc:IsA("BasePart") then
+		if desc:IsA("BasePart") and #cachedCharParts < 180 then
 			table.insert(cachedCharParts, desc)
 		elseif desc:IsA("Humanoid") then
 			activeHumanoid = desc
@@ -2640,6 +2736,7 @@ cleanupAll = function()
 	end
 	cleanedUp = true
 	startupReady = false
+	burstActive = false
 	state.walkSpeed = false
 	state.infiniteSpeed = false
 	state.shiftBoost = false
