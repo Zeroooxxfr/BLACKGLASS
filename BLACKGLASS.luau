@@ -1,4 +1,4 @@
--- BLACKGLASS v2.7 | Fixed FOV Visibility + Upgraded Silent Aim + Safer Adonis Guards
+-- BLACKGLASS v2.8 | Safer Silent Aim & Rapid Fire + Fixed FOV Visibility
 
 local getGlobalEnv = (type(getgenv) == "function") and getgenv or function()
 	return _G
@@ -263,14 +263,6 @@ local function equippedTool()
 			return child
 		end
 	end
-	local backpack = player:FindFirstChildOfClass("Backpack")
-	if backpack then
-		for _, child in ipairs(backpack:GetChildren()) do
-			if child:IsA("Tool") then
-				return child
-			end
-		end
-	end
 	return nil
 end
 
@@ -381,7 +373,6 @@ local function evaluateModelTarget(model, myRoot, camera, useFovFilter, fovCente
 			if onScreen and screenPos.Z > 0 then
 				local pxDist = (Vector2.new(screenPos.X, screenPos.Y) - fovCenter).Magnitude
 				if pxDist <= maxPx then
-					-- Prioritize closest to FOV center, with slight world-distance tie-breaker
 					local score = pxDist + (worldDist * 0.08)
 					if score < bestScore then
 						return aimPart, score
@@ -1024,6 +1015,12 @@ local function ensureHooksInstalled()
 		if cleanedUp or not state.silentAim then
 			return nil
 		end
+		if UserInputService:GetFocusedTextBox() then
+			return nil
+		end
+		if not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+			return nil
+		end
 		local part = findNearestTarget(true)
 		return part and part.Position or nil
 	end
@@ -1092,7 +1089,6 @@ local function ensureHooksInstalled()
 			end
 
 			local method = tostring(getnamecallmethod() or "")
-			-- Strip trailing null-padded suffix if an executor/update appends extra bytes
 			local cleanMethod = string.match(method, "^([%a_]+)") or method
 
 			if state.acBlockKick and self == player and (cleanMethod == "Kick" or cleanMethod == "kick") then
@@ -1219,7 +1215,6 @@ espFolder = make("Folder", {
 	Name = randomTag(),
 }, gui)
 
--- High-ZIndex FOV Circle with Center Reticle
 fovCircleFrame = make("Frame", {
 	Name = randomTag(),
 	AnchorPoint = Vector2.new(0.5, 0.5),
@@ -1353,7 +1348,7 @@ titleLabel = make("TextLabel", {
 	Position = UDim2.fromOffset(32, 0),
 	Size = UDim2.new(0, 175, 1, 0),
 	Font = Enum.Font.GothamBold,
-	Text = "BLACKGLASS  //  V2.7",
+	Text = "BLACKGLASS  //  V2.8",
 	TextColor3 = Color3.fromRGB(248, 250, 252),
 	TextSize = 13,
 	TextXAlignment = Enum.TextXAlignment.Left,
@@ -2043,14 +2038,14 @@ renderPage = function(name)
 		heading("AIM & WEAPON")
 		addToggle("Camera Aimbot (Hold RMB)", "cameraAimbot")
 		addSlider("Aimbot smoothness", "AimbotSmoothness", 0.05, 1, 2)
-		addToggle("Silent Aim (Mouse/Raycast)", "silentAim", function(on)
+		addToggle("Silent Aim (Hold LMB)", "silentAim", function(on)
 			if on and not ensureHooksInstalled() then
 				return false
 			end
 		end)
 		addToggle("Rapid Fire (Hold LMB)", "rapidFire")
-		addSlider("Rapid fire delay (sec)", "RapidFireDelay", 0.02, 1, 2)
-		info("Silent aim targets the closest valid enemy inside the FOV ring; keep Bypass toggles off unless needed.")
+		addSlider("Rapid fire delay (sec)", "RapidFireDelay", 0.06, 1, 2)
+		info("Silent aim only redirects on LMB hold inside FOV; rapid fire keeps a safe minimum delay above 0.06s.")
 	elseif name == "Visuals" then
 		heading("ESP & CAMERA")
 		addToggle("Player ESP (Highlight + Tag)", "playerESP", function(on)
@@ -2410,9 +2405,10 @@ addConnection(RunService.Heartbeat:Connect(function(dt)
 
 	if state.rapidFire and UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) and not UserInputService:GetFocusedTextBox() then
 		local now = os.clock()
-		if now - lastRapidFireTick >= config.RapidFireDelay then
+		local safeDelay = math.max(config.RapidFireDelay, 0.06)
+		if now - lastRapidFireTick >= safeDelay then
 			local tool = equippedTool()
-			if tool then
+			if tool and tool.Enabled ~= false then
 				lastRapidFireTick = now
 				pcall(function()
 					tool:Activate()
