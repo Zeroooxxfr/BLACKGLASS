@@ -1,4 +1,4 @@
--- BLACKGLASS v2.9 | Burst Rapid Fire + 10-Min Stability Cleanup + Car Fling
+-- BLACKGLASS v3.0 | Curve Link + Zero-Cooldown Hold-LMB Rapid Fire + Upgraded Silent Aim
 
 local getGlobalEnv = (type(getgenv) == "function") and getgenv or function()
 	return _G
@@ -98,7 +98,7 @@ local MAX_SPEED_CAP = 500
 local DEFAULT_WALK_SPEED = 16
 local DEFAULT_JUMP_POWER = 50
 local DEFAULT_JUMP_HEIGHT = 7.2
-local MAX_BURST_SHOTS = 6
+local CURVE_SEGMENTS = 18
 
 local config = {
 	WalkSpeed = 64,
@@ -114,7 +114,8 @@ local config = {
 	FieldOfView = 80,
 	AimbotFOV = 140,
 	AimbotSmoothness = 0.25,
-	RapidFireDelay = 0.08,
+	CurveStrength = 0.35,
+	RapidFireDelay = 0.0,
 	MenuScale = 1.0,
 	ToggleKey = Enum.KeyCode.Return,
 	AccentPreset = "Cobalt",
@@ -137,6 +138,7 @@ local state = {
 	npcESP = false,
 	showFOVCircle = false,
 	dragFOVCircle = false,
+	curveLink = false,
 	teamCheck = true,
 	includeTestNPCs = false,
 	cameraAimbot = false,
@@ -166,7 +168,8 @@ local oldFOV = initialCamera and initialCamera.FieldOfView or 70
 
 local cleanedUp = false
 local startupReady = false
-local gui, espFolder
+local gui, espFolder, curveFolder
+local curveNodes = {}
 local fovCircleFrame, fovStroke, fovCenterDot, fovDragHandle
 local fovCustomPos = nil
 local main, mainStroke, bodyRow, searchBox, titleLabel, statusLabel, activeChipLabel, speedChipLabel, bypassBadgeLabel, uiScale
@@ -178,7 +181,7 @@ local flyAttachment, flyVelocity
 local orbitAttachment, orbitVelocity
 local orbitAngle = 0
 local vehicleAttachment, vehicleVelocity
-local burstActive = false
+local lastRapidFireTick = 0
 local lastFovCheckTick = 0
 local lastStatusTick = 0
 local lastEspTextTick = 0
@@ -196,6 +199,7 @@ local resetAllFeatures
 local renderPage
 local updateESP
 local syncFovVisual
+local updateCurveLink
 
 local activeHumanoid = nil
 local activeCamera = initialCamera
@@ -269,36 +273,31 @@ local function equippedTool()
 	return nil
 end
 
--- Fires a capped burst once per left click instead of an unbounded loop
-local function triggerClickBurst()
-	if burstActive or cleanedUp or not startupReady or not state.rapidFire then
+-- Zero-cooldown rapid fire while holding Left Mouse Button (LMB)
+local function stepHoldRapidFire(now)
+	if not state.rapidFire or cleanedUp or not startupReady then
 		return
 	end
 	if UserInputService:GetFocusedTextBox() then
 		return
 	end
+	if not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+		return
+	end
+
+	local delaySec = math.max(tonumber(config.RapidFireDelay) or 0, 0)
+	if delaySec > 0 and (now - lastRapidFireTick) < delaySec then
+		return
+	end
+
 	local tool = equippedTool()
 	if not tool or tool.Enabled == false then
 		return
 	end
 
-	burstActive = true
-	local stepDelay = math.clamp(config.RapidFireDelay, 0.05, 0.5)
-	task.spawn(function()
-		for _ = 1, MAX_BURST_SHOTS do
-			if cleanedUp or not state.rapidFire then
-				break
-			end
-			local currentTool = equippedTool()
-			if not currentTool or currentTool.Parent ~= character() then
-				break
-			end
-			pcall(function()
-				currentTool:Activate()
-			end)
-			task.wait(stepDelay)
-		end
-		burstActive = false
+	lastRapidFireTick = now
+	pcall(function()
+		tool:Activate()
 	end)
 end
 
@@ -395,6 +394,51 @@ syncFovVisual = function()
 	end
 end
 
+local function hideCurveNodes()
+	for _, node in ipairs(curveNodes) do
+		if node and node.Parent then
+			node.Visible = false
+		end
+	end
+end
+
+-- Renders a quadratic Bezier curve link from FOV origin to the best target on screen
+updateCurveLink = function(camera, targetPart)
+	if not state.curveLink or not camera or not targetPart or #curveNodes == 0 then
+		hideCurveNodes()
+		return
+	end
+
+	local screenPos, onScreen = camera:WorldToViewportPoint(targetPart.Position)
+	if not onScreen or screenPos.Z <= 0 then
+		hideCurveNodes()
+		return
+	end
+
+	local p0 = getFovCenterPx(camera)
+	local p2 = Vector2.new(screenPos.X, screenPos.Y)
+	local delta = p2 - p0
+	if delta.Magnitude < 4 then
+		hideCurveNodes()
+		return
+	end
+
+	local perp = Vector2.new(-delta.Y, delta.X).Unit
+	local bend = delta.Magnitude * (tonumber(config.CurveStrength) or 0.35) * 0.32
+	local p1 = (p0 + p2) * 0.5 + (perp * bend)
+
+	for i = 1, #curveNodes do
+		local t = i / (#curveNodes + 1)
+		local inv = 1 - t
+		local pt = (inv * inv * p0) + (2 * inv * t * p1) + (t * t * p2)
+		local node = curveNodes[i]
+		if node and node.Parent then
+			node.Position = UDim2.fromOffset(pt.X, pt.Y)
+			node.Visible = true
+		end
+	end
+end
+
 local function evaluateModelTarget(model, myRoot, camera, useFovFilter, fovCenter, maxPx, bestPart, bestScore)
 	if not model or model == character() then
 		return bestPart, bestScore
@@ -409,7 +453,7 @@ local function evaluateModelTarget(model, myRoot, camera, useFovFilter, fovCente
 			if onScreen and screenPos.Z > 0 then
 				local pxDist = (Vector2.new(screenPos.X, screenPos.Y) - fovCenter).Magnitude
 				if pxDist <= maxPx then
-					local score = pxDist + (worldDist * 0.08)
+					local score = pxDist + (worldDist * 0.05)
 					if score < bestScore then
 						return aimPart, score
 					end
@@ -506,7 +550,6 @@ local function currentVehicle()
 	return model, root, seat
 end
 
--- Applies a clamped outward + upward fling impulse to the current vehicle
 local function flingCurrentVehicle()
 	local model, root, seat = currentVehicle()
 	local targetPart = root or seat
@@ -1306,6 +1349,27 @@ espFolder = make("Folder", {
 	Name = randomTag(),
 }, gui)
 
+curveFolder = make("Folder", {
+	Name = randomTag(),
+}, gui)
+
+for idx = 1, CURVE_SEGMENTS do
+	local ratio = idx / (CURVE_SEGMENTS + 1)
+	local sz = math.clamp(math.floor(9 - (ratio * 4)), 5, 9)
+	local dot = make("Frame", {
+		Name = randomTag(),
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Size = UDim2.fromOffset(sz, sz),
+		BackgroundColor3 = accent().Secondary,
+		BackgroundTransparency = ratio * 0.35,
+		ZIndex = 48,
+		BorderSizePixel = 0,
+		Visible = false,
+	}, curveFolder)
+	make("UICorner", { CornerRadius = UDim.new(1, 0) }, dot)
+	table.insert(curveNodes, dot)
+end
+
 fovCircleFrame = make("Frame", {
 	Name = randomTag(),
 	AnchorPoint = Vector2.new(0.5, 0.5),
@@ -1439,7 +1503,7 @@ titleLabel = make("TextLabel", {
 	Position = UDim2.fromOffset(32, 0),
 	Size = UDim2.new(0, 175, 1, 0),
 	Font = Enum.Font.GothamBold,
-	Text = "BLACKGLASS  //  V2.9",
+	Text = "BLACKGLASS  //  V3.0",
 	TextColor3 = Color3.fromRGB(248, 250, 252),
 	TextSize = 13,
 	TextXAlignment = Enum.TextXAlignment.Left,
@@ -1679,6 +1743,11 @@ local function applyTheme()
 		local handleStroke = fovDragHandle:FindFirstChildOfClass("UIStroke")
 		if handleStroke then
 			handleStroke.Color = pal.Primary
+		end
+	end
+	for _, node in ipairs(curveNodes) do
+		if node and node.Parent then
+			node.BackgroundColor3 = pal.Secondary
 		end
 	end
 	if uiScale then
@@ -2117,12 +2186,18 @@ renderPage = function(name)
 		end)
 		info("Sit in a VehicleSeat first. Car Fling applies a single clamped impulse to prevent physics crashes.")
 	elseif name == "Combat" then
-		heading("TARGETING & FOV CIRCLE")
+		heading("TARGETING, CURVE LINK & FOV")
 		addToggle("Team Check", "teamCheck", function(on)
 			state.teamCheck = on
 			updateESP()
 		end)
 		addToggle("Include TestNPC Targets", "includeTestNPCs")
+		addToggle("Curve Link", "curveLink", function(on)
+			if not on then
+				hideCurveNodes()
+			end
+		end)
+		addSlider("Curve bend strength", "CurveStrength", 0, 1, 2)
 		addToggle("Show FOV Circle", "showFOVCircle", function(on)
 			state.showFOVCircle = on
 			syncFovVisual()
@@ -2144,9 +2219,13 @@ renderPage = function(name)
 				return false
 			end
 		end)
-		addToggle("Rapid Fire Burst (On LMB Click)", "rapidFire")
-		addSlider("Burst shot interval (sec)", "RapidFireDelay", 0.05, 0.5, 2)
-		info("Rapid Fire fires a capped 6-shot burst once per left click; keep Silent Aim off if anti-cheat flags hooks.")
+		addToggle("Rapid Fire (Hold LMB)", "rapidFire", function(on)
+			if on then
+				lastRapidFireTick = 0
+			end
+		end)
+		addSlider("Rapid fire delay (0 = none)", "RapidFireDelay", 0, 0.25, 3)
+		info("Rapid Fire fires continuously while holding Left Click; set delay to 0 for zero cooldown.")
 	elseif name == "Visuals" then
 		heading("ESP & CAMERA")
 		addToggle("Player ESP (Highlight + Tag)", "playerESP", function(on)
@@ -2282,6 +2361,8 @@ resetAllFeatures = function()
 	restoreSpectate()
 	state.playerESP = false
 	state.npcESP = false
+	state.curveLink = false
+	hideCurveNodes()
 	state.showFOVCircle = false
 	state.dragFOVCircle = false
 	syncFovVisual()
@@ -2408,7 +2489,7 @@ addConnection(UserInputService.InputBegan:Connect(function(input, processed)
 	end
 
 	if input.UserInputType == Enum.UserInputType.MouseButton1 and state.rapidFire then
-		triggerClickBurst()
+		stepHoldRapidFire(os.clock())
 	end
 
 	if input.KeyCode == Enum.KeyCode.Space and state.infiniteJump then
@@ -2448,6 +2529,9 @@ addConnection(RunService.Heartbeat:Connect(function(dt)
 	if cleanedUp or not startupReady then
 		return
 	end
+
+	stepHoldRapidFire(os.clock())
+
 	local hum = humanoid()
 	if hum then
 		enforceWalkSpeed(hum)
@@ -2587,18 +2671,28 @@ addConnection(RunService.RenderStepped:Connect(function(dt)
 		end
 	end
 
+	local needTarget = (fovCircleFrame and fovCircleFrame.Visible) or state.curveLink or state.cameraAimbot
+	local activeTarget = nil
+	if needTarget and (now - lastFovCheckTick >= 0.05) then
+		lastFovCheckTick = now
+		activeTarget = findNearestTarget(true)
+		fovHasTarget = activeTarget ~= nil
+	elseif not needTarget then
+		fovHasTarget = false
+	end
+
 	if fovCircleFrame and fovCircleFrame.Visible then
 		syncFovVisual()
-		if (state.cameraAimbot or state.silentAim) and (now - lastFovCheckTick >= 0.065) then
-			lastFovCheckTick = now
-			fovHasTarget = findNearestTarget(true) ~= nil
-		elseif not state.cameraAimbot and not state.silentAim then
-			fovHasTarget = false
-		end
-
 		if fovStroke then
 			fovStroke.Color = fovHasTarget and Color3.fromRGB(244, 63, 94) or accent().Primary
 		end
+	end
+
+	if state.curveLink then
+		local linkTarget = activeTarget or findNearestTarget(true)
+		updateCurveLink(camera, linkTarget)
+	else
+		hideCurveNodes()
 	end
 
 	if not state.cameraAimbot then
@@ -2610,7 +2704,7 @@ addConnection(RunService.RenderStepped:Connect(function(dt)
 	if not camera then
 		return
 	end
-	local targetPart = findNearestTarget(true)
+	local targetPart = activeTarget or findNearestTarget(true)
 	if not targetPart then
 		return
 	end
@@ -2736,7 +2830,6 @@ cleanupAll = function()
 	end
 	cleanedUp = true
 	startupReady = false
-	burstActive = false
 	state.walkSpeed = false
 	state.infiniteSpeed = false
 	state.shiftBoost = false
@@ -2752,6 +2845,7 @@ cleanupAll = function()
 	state.customFOV = false
 	state.playerESP = false
 	state.npcESP = false
+	state.curveLink = false
 	state.showFOVCircle = false
 	state.dragFOVCircle = false
 	state.cameraAimbot = false
