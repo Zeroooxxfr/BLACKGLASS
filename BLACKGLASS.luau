@@ -1,8 +1,5 @@
--- BLACKGLASS | Pure Client Executor Script (Zero Remotes)
+-- BLACKGLASS v2 | Pure Client Executor Script
 -- Safe to re-execute: cleans up any prior BLACKGLASS instance before mounting.
---
--- Pure client-side features only: no RemoteEvent / RemoteFunction calls.
--- Vehicle controls require sitting in a VehicleSeat.
 
 local getGlobalEnv = (type(getgenv) == "function") and getgenv or function()
 	return _G
@@ -20,6 +17,7 @@ local RunService = game:GetService("RunService")
 local Lighting = game:GetService("Lighting")
 local CollectionService = game:GetService("CollectionService")
 local CoreGui = game:GetService("CoreGui")
+local HttpService = game:GetService("HttpService")
 
 local player = Players.LocalPlayer
 if not player then
@@ -27,24 +25,49 @@ if not player then
 	player = Players.LocalPlayer
 end
 
+-- Executor capability detection
+local hasHookMetamethod = (type(hookmetamethod) == "function")
+	and (type(getnamecallmethod) == "function")
+	and (type(checkcaller) == "function")
+local hasNewCClosure = (type(newcclosure) == "function")
+local hasGetGC = (type(getgc) == "function")
+local hasGetHui = (type(gethui) == "function")
+
+local function wrapClosure(fn)
+	if hasNewCClosure then
+		return newcclosure(fn)
+	end
+	return fn
+end
+
+local function randomTag()
+	return "UI_" .. string.sub(HttpService:GenerateGUID(false), 1, 8)
+end
+
 local ACCENT_PRESETS = {
 	Cobalt = {
 		Primary = Color3.fromRGB(59, 130, 246),
 		Hover = Color3.fromRGB(37, 99, 235),
-		Soft = Color3.fromRGB(30, 58, 138),
+		Soft = Color3.fromRGB(23, 42, 84),
 		Text = Color3.fromRGB(147, 197, 253),
 	},
 	Crimson = {
 		Primary = Color3.fromRGB(225, 29, 72),
 		Hover = Color3.fromRGB(190, 18, 60),
-		Soft = Color3.fromRGB(136, 19, 55),
+		Soft = Color3.fromRGB(88, 20, 44),
 		Text = Color3.fromRGB(253, 164, 175),
 	},
 	Emerald = {
 		Primary = Color3.fromRGB(16, 185, 129),
 		Hover = Color3.fromRGB(5, 150, 105),
-		Soft = Color3.fromRGB(6, 95, 70),
+		Soft = Color3.fromRGB(14, 62, 48),
 		Text = Color3.fromRGB(110, 231, 183),
+	},
+	Amethyst = {
+		Primary = Color3.fromRGB(139, 92, 246),
+		Hover = Color3.fromRGB(124, 58, 237),
+		Soft = Color3.fromRGB(49, 28, 92),
+		Text = Color3.fromRGB(196, 181, 253),
 	},
 }
 
@@ -66,6 +89,7 @@ local config = {
 	AccentPreset = "Cobalt",
 }
 
+local DEFAULT_WALK_SPEED = 16
 local DEFAULT_JUMP_POWER = 50
 local DEFAULT_JUMP_HEIGHT = 7.2
 
@@ -83,12 +107,25 @@ local state = {
 	playerESP = false,
 	npcESP = false,
 	showFOVCircle = false,
+	dragFOVCircle = false,
 	teamCheck = true,
 	includeTestNPCs = false,
 	cameraAimbot = false,
 	silentAim = false,
 	rapidFire = false,
 	spectating = false,
+	-- Anti-cheat / Adonis mitigation toggles
+	acPropertySpoof = true,
+	acBlockKick = true,
+	acFilterRemotes = true,
+	acAdonisNeutralize = false,
+}
+
+local bypassStats = {
+	spoofedReads = 0,
+	blockedKicks = 0,
+	blockedRemotes = 0,
+	neutralizedFuncs = 0,
 }
 
 local oldLighting = {
@@ -102,8 +139,9 @@ local oldFOV = initialCamera and initialCamera.FieldOfView or 70
 
 local cleanedUp = false
 local gui
-local fovCircleFrame, fovStroke
-local main, mainStroke, titleLabel, statusLabel, uiScale
+local fovCircleFrame, fovStroke, fovDragHandle
+local fovCustomPos = nil -- UDim2 when dragged off-center; nil = screen center
+local main, mainStroke, titleLabel, statusLabel, bypassBadgeLabel, uiScale
 local navButtons = {}
 local activePage = "Movement"
 local flyAttachment, flyVelocity
@@ -117,10 +155,6 @@ local toggleUpdaters = {}
 local espHighlights = {}
 local connections = {}
 local cleanupAll
-
-local hasExecutorHooks = (type(hookmetamethod) == "function")
-	and (type(getnamecallmethod) == "function")
-	and (type(checkcaller) == "function")
 
 local function accent()
 	return ACCENT_PRESETS[config.AccentPreset] or ACCENT_PRESETS.Cobalt
@@ -204,7 +238,21 @@ local function getFovRadiusPx(camera)
 	if not camera then
 		return 140
 	end
-	return math.max(40, (config.AimbotFOV / 180) * math.min(camera.ViewportSize.X, camera.ViewportSize.Y))
+	return math.max(30, (config.AimbotFOV / 180) * math.min(camera.ViewportSize.X, camera.ViewportSize.Y))
+end
+
+local function getFovCenterPx(camera)
+	if fovCircleFrame and fovCircleFrame.Parent then
+		local absPos = fovCircleFrame.AbsolutePosition
+		local absSize = fovCircleFrame.AbsoluteSize
+		if absSize.X > 0 and absSize.Y > 0 then
+			return Vector2.new(absPos.X + absSize.X * 0.5, absPos.Y + absSize.Y * 0.5)
+		end
+	end
+	if camera then
+		return Vector2.new(camera.ViewportSize.X * 0.5, camera.ViewportSize.Y * 0.5)
+	end
+	return Vector2.zero
 end
 
 local function findNearestTarget(maxScreenFovDeg)
@@ -216,7 +264,7 @@ local function findNearestTarget(maxScreenFovDeg)
 
 	local bestPart = nil
 	local bestScore = math.huge
-	local viewportCenter = camera and Vector2.new(camera.ViewportSize.X * 0.5, camera.ViewportSize.Y * 0.5) or Vector2.zero
+	local fovCenter = getFovCenterPx(camera)
 
 	local candidateModels = {}
 	for _, other in ipairs(Players:GetPlayers()) do
@@ -241,7 +289,7 @@ local function findNearestTarget(maxScreenFovDeg)
 			if maxScreenFovDeg and camera then
 				local screenPos, onScreen = camera:WorldToViewportPoint(aimPart.Position)
 				if onScreen and screenPos.Z > 0 then
-					local pxDist = (Vector2.new(screenPos.X, screenPos.Y) - viewportCenter).Magnitude
+					local pxDist = (Vector2.new(screenPos.X, screenPos.Y) - fovCenter).Magnitude
 					local maxPx = getFovRadiusPx(camera)
 					if pxDist <= maxPx and pxDist < bestScore then
 						bestScore = pxDist
@@ -347,11 +395,11 @@ local function setOrbitPlayer(enabled)
 	end
 
 	orbitAttachment = Instance.new("Attachment")
-	orbitAttachment.Name = "BLACKGLASS_OrbitAttachment"
+	orbitAttachment.Name = randomTag()
 	orbitAttachment.Parent = root
 
 	orbitVelocity = Instance.new("LinearVelocity")
-	orbitVelocity.Name = "BLACKGLASS_OrbitVelocity"
+	orbitVelocity.Name = randomTag()
 	orbitVelocity.Attachment0 = orbitAttachment
 	orbitVelocity.RelativeTo = Enum.ActuatorRelativeTo.World
 	orbitVelocity.MaxForce = math.huge
@@ -394,11 +442,11 @@ local function setCharacterFly(enabled)
 	hum.PlatformStand = true
 
 	flyAttachment = Instance.new("Attachment")
-	flyAttachment.Name = "BLACKGLASS_FlyAttachment"
+	flyAttachment.Name = randomTag()
 	flyAttachment.Parent = root
 
 	flyVelocity = Instance.new("LinearVelocity")
-	flyVelocity.Name = "BLACKGLASS_FlyVelocity"
+	flyVelocity.Name = randomTag()
 	flyVelocity.Attachment0 = flyAttachment
 	flyVelocity.RelativeTo = Enum.ActuatorRelativeTo.World
 	flyVelocity.MaxForce = math.huge
@@ -424,11 +472,11 @@ local function setVehicleFly(enabled)
 	end
 
 	vehicleAttachment = Instance.new("Attachment")
-	vehicleAttachment.Name = "BLACKGLASS_VehicleFlyAttachment"
+	vehicleAttachment.Name = randomTag()
 	vehicleAttachment.Parent = root
 
 	vehicleVelocity = Instance.new("LinearVelocity")
-	vehicleVelocity.Name = "BLACKGLASS_VehicleFlyVelocity"
+	vehicleVelocity.Name = randomTag()
 	vehicleVelocity.Attachment0 = vehicleAttachment
 	vehicleVelocity.RelativeTo = Enum.ActuatorRelativeTo.World
 	vehicleVelocity.MaxForce = math.huge
@@ -550,9 +598,11 @@ local function ensureHighlight(model, fillColor)
 		return
 	end
 	local highlight = Instance.new("Highlight")
-	highlight.Name = "BLACKGLASS_Highlight"
+	highlight.Name = randomTag()
 	highlight.FillColor = fillColor
 	highlight.OutlineColor = Color3.fromRGB(226, 232, 240)
+	highlight.FillTransparency = 0.55
+	highlight.OutlineTransparency = 0.15
 	highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
 	highlight.Adornee = model
 	highlight.Parent = gui
@@ -596,8 +646,88 @@ local function updateESP()
 	end
 end
 
--- Client-side Silent Aim (Mouse & Workspace raycast hook; zero remotes)
-if hasExecutorHooks then
+-- Adonis & Client Anti-Cheat GC Neutralizer
+local function neutralizeAdonisDetectors()
+	if not hasGetGC or type(hookfunction) ~= "function" then
+		return 0
+	end
+	local count = 0
+	pcall(function()
+		for _, obj in ipairs(getgc(true)) do
+			if type(obj) == "table" then
+				local detectedFn = rawget(obj, "Detected")
+				local killFn = rawget(obj, "Kill")
+				if type(detectedFn) == "function" and type(killFn) == "function" then
+					pcall(function()
+						hookfunction(detectedFn, wrapClosure(function(action, info, noCrash)
+							if action ~= "_" then
+								bypassStats.neutralizedFuncs += 1
+							end
+							return true
+						end))
+						count += 1
+					end)
+					pcall(function()
+						hookfunction(killFn, wrapClosure(function()
+							bypassStats.neutralizedFuncs += 1
+							return
+						end))
+						count += 1
+					end)
+				end
+			end
+		end
+	end)
+	bypassStats.neutralizedFuncs += count
+	return count
+end
+
+-- Suspicious remote payload classifier (Adonis / generic client AC reports)
+local SUSPICIOUS_REMOTE_TOKENS = {
+	"adonis",
+	"anticheat",
+	"anti_cheat",
+	"exploit",
+	"detection",
+	"detected",
+	"cheat",
+	"tamper",
+	"fly",
+	"noclip",
+	"walkspeed",
+	"jumppower",
+	"cframe",
+	"bodyvelocity",
+	"linearvelocity",
+	"dex",
+	"hook",
+	"kick",
+	"ban",
+}
+
+local function isSuspiciousRemoteCall(remote, args)
+	local nameLower = string.lower(remote.Name)
+	for _, token in ipairs(SUSPICIOUS_REMOTE_TOKENS) do
+		if string.find(nameLower, token, 1, true) then
+			return true
+		end
+	end
+	for i = 1, math.min(#args, 4) do
+		local v = args[i]
+		if type(v) == "string" then
+			local strLower = string.lower(v)
+			for _, token in ipairs(SUSPICIOUS_REMOTE_TOKENS) do
+				if string.find(strLower, token, 1, true) then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+-- Combined Metamethod Hooks (Property Spoofing + Kick/Remote Guard + Silent Aim)
+if hasHookMetamethod then
 	local oldIndex
 	local oldNamecall
 
@@ -610,57 +740,121 @@ if hasExecutorHooks then
 	end
 
 	pcall(function()
-		oldIndex = hookmetamethod(game, "__index", function(self, key)
-			if not cleanedUp and state.silentAim and not checkcaller() and typeof(self) == "Instance" and self:IsA("Mouse") then
-				local targetPos = getSilentTargetPos()
-				if targetPos then
-					local lowerKey = string.lower(tostring(key))
-					if lowerKey == "hit" then
-						return CFrame.new(targetPos)
-					elseif lowerKey == "unitray" then
-						local realRay = oldIndex(self, key)
-						if typeof(realRay) == "Ray" and realRay.Origin.Magnitude > 0 then
-							local dir = (targetPos - realRay.Origin)
-							if dir.Magnitude > 1e-4 then
-								return Ray.new(realRay.Origin, dir.Unit)
+		oldIndex = hookmetamethod(game, "__index", wrapClosure(function(self, key)
+			if not cleanedUp and not checkcaller() and typeof(self) == "Instance" then
+				local keyStr = tostring(key)
+
+				-- 1. Anti-Cheat Property Spoofing for non-executor game scripts
+				if state.acPropertySpoof then
+					local myChar = character()
+					if myChar and self:IsA("Humanoid") and self:IsDescendantOf(myChar) then
+						if keyStr == "WalkSpeed" and state.walkSpeed then
+							bypassStats.spoofedReads += 1
+							return DEFAULT_WALK_SPEED
+						elseif keyStr == "JumpPower" and state.customJumpPower then
+							bypassStats.spoofedReads += 1
+							return DEFAULT_JUMP_POWER
+						elseif keyStr == "JumpHeight" and state.customJumpPower then
+							bypassStats.spoofedReads += 1
+							return DEFAULT_JUMP_HEIGHT
+						elseif keyStr == "PlatformStand" and state.characterFly then
+							bypassStats.spoofedReads += 1
+							return false
+						end
+					elseif myChar and self:IsA("BasePart") and self:IsDescendantOf(myChar) then
+						if keyStr == "CanCollide" and state.noclip and savedPartCollide[self] ~= nil then
+							bypassStats.spoofedReads += 1
+							return savedPartCollide[self]
+						end
+					elseif self:IsA("Camera") and self == workspace.CurrentCamera then
+						if keyStr == "FieldOfView" and state.customFOV then
+							bypassStats.spoofedReads += 1
+							return oldFOV
+						end
+					elseif self:IsA("VehicleSeat") and seatBaseMaxSpeed[self] ~= nil then
+						if keyStr == "MaxSpeed" and state.vehicleSpeed then
+							bypassStats.spoofedReads += 1
+							return seatBaseMaxSpeed[self]
+						end
+					end
+				end
+
+				-- 2. Silent Aim Mouse redirection
+				if state.silentAim and self:IsA("Mouse") then
+					local targetPos = getSilentTargetPos()
+					if targetPos then
+						local lowerKey = string.lower(keyStr)
+						if lowerKey == "hit" then
+							return CFrame.new(targetPos)
+						elseif lowerKey == "unitray" then
+							local realRay = oldIndex(self, key)
+							if typeof(realRay) == "Ray" and realRay.Origin.Magnitude > 0 then
+								local dir = (targetPos - realRay.Origin)
+								if dir.Magnitude > 1e-4 then
+									return Ray.new(realRay.Origin, dir.Unit)
+								end
 							end
 						end
 					end
 				end
 			end
 			return oldIndex(self, key)
-		end)
+		end))
 	end)
 
 	pcall(function()
-		oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
-			if not cleanedUp and state.silentAim and not checkcaller() and self == workspace then
+		oldNamecall = hookmetamethod(game, "__namecall", wrapClosure(function(self, ...)
+			if not cleanedUp and not checkcaller() and typeof(self) == "Instance" then
 				local method = getnamecallmethod()
-				local targetPos = getSilentTargetPos()
-				if targetPos then
+
+				-- 1. Client Kick Blocker
+				if state.acBlockKick and self == player and (method == "Kick" or method == "kick") then
+					bypassStats.blockedKicks += 1
+					return nil
+				end
+
+				-- 2. Suspicious Anti-Cheat Remote Filter
+				if state.acFilterRemotes
+					and (method == "FireServer" or method == "InvokeServer")
+					and (self:IsA("RemoteEvent") or self:IsA("RemoteFunction")) then
 					local args = { ... }
-					if method == "Raycast" and typeof(args[1]) == "Vector3" and typeof(args[2]) == "Vector3" then
-						local origin = args[1]
-						local len = math.max(args[2].Magnitude, 1)
-						local dir = (targetPos - origin)
-						if dir.Magnitude > 1e-4 then
-							args[2] = dir.Unit * len
-							return oldNamecall(self, table.unpack(args))
+					if isSuspiciousRemoteCall(self, args) then
+						bypassStats.blockedRemotes += 1
+						if method == "InvokeServer" then
+							return nil
 						end
-					elseif (method == "FindPartOnRay" or method == "FindPartOnRayWithIgnoreList" or method == "FindPartOnRayWithWhitelist")
-						and typeof(args[1]) == "Ray" then
-						local ray = args[1]
-						local len = math.max(ray.Direction.Magnitude, 1)
-						local dir = (targetPos - ray.Origin)
-						if dir.Magnitude > 1e-4 then
-							args[1] = Ray.new(ray.Origin, dir.Unit * len)
-							return oldNamecall(self, table.unpack(args))
+						return
+					end
+				end
+
+				-- 3. Silent Aim Workspace Raycast redirection
+				if state.silentAim and self == workspace then
+					local targetPos = getSilentTargetPos()
+					if targetPos then
+						local args = { ... }
+						if method == "Raycast" and typeof(args[1]) == "Vector3" and typeof(args[2]) == "Vector3" then
+							local origin = args[1]
+							local len = math.max(args[2].Magnitude, 1)
+							local dir = (targetPos - origin)
+							if dir.Magnitude > 1e-4 then
+								args[2] = dir.Unit * len
+								return oldNamecall(self, table.unpack(args))
+							end
+						elseif (method == "FindPartOnRay" or method == "FindPartOnRayWithIgnoreList" or method == "FindPartOnRayWithWhitelist")
+							and typeof(args[1]) == "Ray" then
+							local ray = args[1]
+							local len = math.max(ray.Direction.Magnitude, 1)
+							local dir = (targetPos - ray.Origin)
+							if dir.Magnitude > 1e-4 then
+								args[1] = Ray.new(ray.Origin, dir.Unit * len)
+								return oldNamecall(self, table.unpack(args))
+							end
 						end
 					end
 				end
 			end
 			return oldNamecall(self, ...)
-		end)
+		end))
 	end)
 end
 
@@ -674,24 +868,27 @@ local function make(className, properties, parent)
 end
 
 local function resolveGuiParent()
-	local okCore, coreTarget = pcall(function()
-		local existing = CoreGui:FindFirstChild("BLACKGLASS_UI_Host")
-		if existing then
-			return existing
+	if hasGetHui then
+		local okHui, hui = pcall(gethui)
+		if okHui and hui then
+			return hui, "gethui"
 		end
+	end
+
+	local okCore, coreTarget = pcall(function()
 		local folder = Instance.new("Folder")
-		folder.Name = "BLACKGLASS_UI_Host"
+		folder.Name = randomTag()
 		folder.Parent = CoreGui
 		return folder
 	end)
 	if okCore and coreTarget then
-		return coreTarget, true
+		return coreTarget, "CoreGui"
 	end
 
 	local fallback = player:FindFirstChild("PlayerGui")
 	if not fallback then
 		fallback = Instance.new("Folder")
-		fallback.Name = "BLACKGLASS_PendingGuiHost"
+		fallback.Name = randomTag()
 		task.spawn(function()
 			local pg = player:WaitForChild("PlayerGui", 15)
 			if pg and not cleanedUp and gui and gui.Parent == fallback then
@@ -700,63 +897,167 @@ local function resolveGuiParent()
 			end
 		end)
 	end
-	return fallback, false
+	return fallback, "PlayerGui"
 end
 
-local guiParent, usingCoreGui = resolveGuiParent()
+local guiParent, guiHostName = resolveGuiParent()
 
 gui = make("ScreenGui", {
-	Name = "BLACKGLASS",
+	Name = randomTag(),
 	ResetOnSpawn = false,
 	IgnoreGuiInset = true,
 	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 }, guiParent)
 
+-- Draggable & Dynamic FOV Circle
 fovCircleFrame = make("Frame", {
-	Name = "FOVCircle",
+	Name = randomTag(),
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.fromScale(0.5, 0.5),
 	Size = UDim2.fromOffset(280, 280),
 	BackgroundTransparency = 1,
+	Active = false,
 	Visible = false,
 }, gui)
 make("UICorner", { CornerRadius = UDim.new(1, 0) }, fovCircleFrame)
-fovStroke = make("UIStroke", { Color = accent().Primary, Thickness = 1.5, Transparency = 0.2 }, fovCircleFrame)
+fovStroke = make("UIStroke", {
+	Color = accent().Primary,
+	Thickness = 1.6,
+	Transparency = 0.18,
+}, fovCircleFrame)
 
+fovDragHandle = make("TextButton", {
+	Name = randomTag(),
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.new(0.5, 0, 1, 14),
+	Size = UDim2.fromOffset(104, 22),
+	BackgroundColor3 = Color3.fromRGB(14, 18, 27),
+	Text = "✥ DRAG FOV",
+	TextColor3 = accent().Text,
+	TextSize = 10,
+	Font = Enum.Font.GothamBold,
+	AutoButtonColor = false,
+	BorderSizePixel = 0,
+	Visible = false,
+}, fovCircleFrame)
+make("UICorner", { CornerRadius = UDim.new(1, 0) }, fovDragHandle)
+make("UIStroke", { Color = accent().Primary, Thickness = 1, Transparency = 0.3 }, fovDragHandle)
+
+local function syncFovDragState()
+	if not fovCircleFrame or not fovDragHandle then
+		return
+	end
+	fovCircleFrame.Active = state.dragFOVCircle
+	fovDragHandle.Visible = state.showFOVCircle and state.dragFOVCircle
+end
+
+-- Enable dragging the FOV circle via either the circle area (when unlocked) or its drag pill
+do
+	local draggingFov = false
+	local fovDragStart
+	local fovStartPos
+
+	local function beginFovDrag(input)
+		if not state.dragFOVCircle then
+			return
+		end
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			draggingFov = true
+			fovDragStart = input.Position
+			local center = getFovCenterPx(workspace.CurrentCamera)
+			fovStartPos = UDim2.fromOffset(center.X, center.Y)
+			fovCircleFrame.Position = fovStartPos
+			fovCustomPos = fovStartPos
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					draggingFov = false
+				end
+			end)
+		end
+	end
+
+	fovCircleFrame.InputBegan:Connect(beginFovDrag)
+	fovDragHandle.InputBegan:Connect(beginFovDrag)
+
+	addConnection(UserInputService.InputChanged:Connect(function(input)
+		if draggingFov and (input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = input.Position - fovDragStart
+			local camera = workspace.CurrentCamera
+			local maxX = camera and camera.ViewportSize.X or 1920
+			local maxY = camera and camera.ViewportSize.Y or 1080
+			local newX = math.clamp(fovStartPos.X.Offset + delta.X, 0, maxX)
+			local newY = math.clamp(fovStartPos.Y.Offset + delta.Y, 0, maxY)
+			fovCustomPos = UDim2.fromOffset(newX, newY)
+			fovCircleFrame.Position = fovCustomPos
+		end
+	end))
+end
+
+-- Main Window Shell (Upgraded Glass / Slate Theme)
 main = make("Frame", {
-	Name = "Main",
-	Size = UDim2.fromOffset(620, 440),
-	Position = UDim2.new(0.5, -310, 0.5, -220),
-	BackgroundColor3 = Color3.fromRGB(11, 14, 20),
+	Name = randomTag(),
+	Size = UDim2.fromOffset(660, 470),
+	Position = UDim2.new(0.5, -330, 0.5, -235),
+	BackgroundColor3 = Color3.fromRGB(10, 13, 19),
 	BorderSizePixel = 0,
 }, gui)
-make("UICorner", { CornerRadius = UDim.new(0, 6) }, main)
-mainStroke = make("UIStroke", { Color = accent().Primary, Thickness = 1.2, Transparency = 0.35 }, main)
+make("UICorner", { CornerRadius = UDim.new(0, 8) }, main)
+mainStroke = make("UIStroke", { Color = accent().Primary, Thickness = 1.3, Transparency = 0.3 }, main)
 uiScale = make("UIScale", { Scale = config.MenuScale }, main)
 
 local titleBar = make("Frame", {
-	Name = "TitleBar",
-	Size = UDim2.new(1, 0, 0, 44),
-	BackgroundColor3 = Color3.fromRGB(17, 21, 30),
+	Name = randomTag(),
+	Size = UDim2.new(1, 0, 0, 48),
+	BackgroundColor3 = Color3.fromRGB(15, 19, 28),
 	BorderSizePixel = 0,
 }, main)
-make("UICorner", { CornerRadius = UDim.new(0, 6) }, titleBar)
+make("UICorner", { CornerRadius = UDim.new(0, 8) }, titleBar)
+
+-- Bottom hairline divider under titleBar
+make("Frame", {
+	Size = UDim2.new(1, 0, 0, 1),
+	Position = UDim2.new(0, 0, 1, -1),
+	BackgroundColor3 = Color3.fromRGB(30, 41, 59),
+	BorderSizePixel = 0,
+}, titleBar)
+
+local accentDot = make("Frame", {
+	Size = UDim2.fromOffset(8, 8),
+	Position = UDim2.fromOffset(14, 20),
+	BackgroundColor3 = accent().Primary,
+	BorderSizePixel = 0,
+}, titleBar)
+make("UICorner", { CornerRadius = UDim.new(1, 0) }, accentDot)
 
 titleLabel = make("TextLabel", {
 	BackgroundTransparency = 1,
-	Position = UDim2.fromOffset(14, 0),
-	Size = UDim2.new(0.55, 0, 1, 0),
+	Position = UDim2.fromOffset(30, 0),
+	Size = UDim2.new(0.42, 0, 1, 0),
 	Font = Enum.Font.GothamBold,
-	Text = "BLACKGLASS  /  CLIENT MENU",
+	Text = "BLACKGLASS  //  V2",
 	TextColor3 = Color3.fromRGB(241, 245, 249),
 	TextSize = 13,
 	TextXAlignment = Enum.TextXAlignment.Left,
 }, titleBar)
 
+bypassBadgeLabel = make("TextLabel", {
+	BackgroundColor3 = Color3.fromRGB(20, 27, 40),
+	Position = UDim2.new(0.42, 0, 0.5, -11),
+	Size = UDim2.fromOffset(140, 22),
+	Font = Enum.Font.Code,
+	Text = hasHookMetamethod and "SHIELD: ARMED" or "SHIELD: BASIC",
+	TextColor3 = hasHookMetamethod and Color3.fromRGB(52, 211, 153) or Color3.fromRGB(251, 191, 36),
+	TextSize = 10,
+	BorderSizePixel = 0,
+}, titleBar)
+make("UICorner", { CornerRadius = UDim.new(0, 4) }, bypassBadgeLabel)
+
 statusLabel = make("TextLabel", {
 	BackgroundTransparency = 1,
-	Position = UDim2.new(0.52, 0, 0, 0),
-	Size = UDim2.new(0.4, 0, 1, 0),
+	Position = UDim2.new(0.65, 0, 0, 0),
+	Size = UDim2.new(0.27, 0, 1, 0),
 	Font = Enum.Font.Code,
 	Text = "SYS: READY",
 	TextColor3 = accent().Text,
@@ -766,7 +1067,7 @@ statusLabel = make("TextLabel", {
 
 local closeButton = make("TextButton", {
 	Size = UDim2.fromOffset(28, 26),
-	Position = UDim2.new(1, -38, 0, 9),
+	Position = UDim2.new(1, -38, 0.5, -13),
 	BackgroundColor3 = Color3.fromRGB(159, 18, 57),
 	Text = "×",
 	TextColor3 = Color3.new(1, 1, 1),
@@ -774,52 +1075,55 @@ local closeButton = make("TextButton", {
 	Font = Enum.Font.GothamBold,
 	BorderSizePixel = 0,
 }, titleBar)
-make("UICorner", { CornerRadius = UDim.new(0, 4) }, closeButton)
+make("UICorner", { CornerRadius = UDim.new(0, 5) }, closeButton)
 
 local sidebar = make("Frame", {
-	Position = UDim2.fromOffset(10, 54),
-	Size = UDim2.fromOffset(142, 376),
-	BackgroundColor3 = Color3.fromRGB(15, 19, 27),
+	Position = UDim2.fromOffset(12, 58),
+	Size = UDim2.fromOffset(148, 400),
+	BackgroundColor3 = Color3.fromRGB(14, 18, 26),
 	BorderSizePixel = 0,
 }, main)
-make("UICorner", { CornerRadius = UDim.new(0, 5) }, sidebar)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, sidebar)
+make("UIStroke", { Color = Color3.fromRGB(28, 36, 52), Thickness = 1 }, sidebar)
 make("UIListLayout", {
 	Padding = UDim.new(0, 6),
 	SortOrder = Enum.SortOrder.LayoutOrder,
 }, sidebar)
 make("UIPadding", {
-	PaddingTop = UDim.new(0, 8),
-	PaddingLeft = UDim.new(0, 8),
-	PaddingRight = UDim.new(0, 8),
-}, sidebar)
-
-local content = make("ScrollingFrame", {
-	Position = UDim2.fromOffset(162, 54),
-	Size = UDim2.new(1, -172, 1, -64),
-	BackgroundColor3 = Color3.fromRGB(15, 19, 27),
-	BorderSizePixel = 0,
-	ScrollBarThickness = 4,
-	CanvasSize = UDim2.fromOffset(0, 0),
-	AutomaticCanvasSize = Enum.AutomaticSize.Y,
-}, main)
-make("UICorner", { CornerRadius = UDim.new(0, 5) }, content)
-make("UIListLayout", {
-	Padding = UDim.new(0, 7),
-	SortOrder = Enum.SortOrder.LayoutOrder,
-}, content)
-make("UIPadding", {
 	PaddingTop = UDim.new(0, 10),
 	PaddingLeft = UDim.new(0, 10),
 	PaddingRight = UDim.new(0, 10),
-	PaddingBottom = UDim.new(0, 10),
+}, sidebar)
+
+local content = make("ScrollingFrame", {
+	Position = UDim2.fromOffset(170, 58),
+	Size = UDim2.new(1, -182, 1, -70),
+	BackgroundColor3 = Color3.fromRGB(14, 18, 26),
+	BorderSizePixel = 0,
+	ScrollBarThickness = 4,
+	ScrollBarImageColor3 = accent().Primary,
+	CanvasSize = UDim2.fromOffset(0, 0),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, main)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, content)
+make("UIStroke", { Color = Color3.fromRGB(28, 36, 52), Thickness = 1 }, content)
+make("UIListLayout", {
+	Padding = UDim.new(0, 8),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, content)
+make("UIPadding", {
+	PaddingTop = UDim.new(0, 12),
+	PaddingLeft = UDim.new(0, 12),
+	PaddingRight = UDim.new(0, 12),
+	PaddingBottom = UDim.new(0, 12),
 }, content)
 
 local function refreshNavStyles()
 	local pal = accent()
 	for label, btn in pairs(navButtons) do
 		local selected = (label == activePage)
-		btn.BackgroundColor3 = selected and pal.Primary or Color3.fromRGB(24, 30, 42)
-		btn.TextColor3 = selected and Color3.new(1, 1, 1) or Color3.fromRGB(203, 213, 225)
+		btn.BackgroundColor3 = selected and pal.Primary or Color3.fromRGB(21, 27, 38)
+		btn.TextColor3 = selected and Color3.new(1, 1, 1) or Color3.fromRGB(186, 198, 214)
 	end
 end
 
@@ -828,11 +1132,24 @@ local function applyTheme()
 	if mainStroke then
 		mainStroke.Color = pal.Primary
 	end
+	if accentDot then
+		accentDot.BackgroundColor3 = pal.Primary
+	end
 	if statusLabel then
 		statusLabel.TextColor3 = pal.Text
 	end
+	if content then
+		content.ScrollBarImageColor3 = pal.Primary
+	end
 	if fovStroke then
 		fovStroke.Color = pal.Primary
+	end
+	if fovDragHandle then
+		fovDragHandle.TextColor3 = pal.Text
+		local handleStroke = fovDragHandle:FindFirstChildOfClass("UIStroke")
+		if handleStroke then
+			handleStroke.Color = pal.Primary
+		end
 	end
 	if uiScale then
 		uiScale.Scale = config.MenuScale
@@ -851,46 +1168,58 @@ local function clearContent()
 end
 
 local function heading(text)
-	make("TextLabel", {
+	local wrap = make("Frame", {
 		BackgroundTransparency = 1,
 		Size = UDim2.new(1, -4, 0, 22),
+	}, content)
+	make("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 1, 0),
 		Font = Enum.Font.GothamBold,
 		Text = text,
 		TextColor3 = accent().Text,
-		TextSize = 12,
+		TextSize = 11,
 		TextXAlignment = Enum.TextXAlignment.Left,
-	}, content)
+	}, wrap)
 end
 
 local function rowFrame(height)
 	local frame = make("Frame", {
-		Size = UDim2.new(1, -4, 0, height or 36),
-		BackgroundColor3 = Color3.fromRGB(22, 28, 40),
+		Size = UDim2.new(1, -4, 0, height or 38),
+		BackgroundColor3 = Color3.fromRGB(20, 26, 37),
 		BorderSizePixel = 0,
 	}, content)
-	make("UICorner", { CornerRadius = UDim.new(0, 4) }, frame)
+	make("UICorner", { CornerRadius = UDim.new(0, 5) }, frame)
+	make("UIStroke", { Color = Color3.fromRGB(32, 41, 58), Thickness = 1 }, frame)
 	return frame
 end
 
 local function info(text)
+	local card = make("Frame", {
+		Size = UDim2.new(1, -4, 0, 42),
+		BackgroundColor3 = Color3.fromRGB(16, 21, 31),
+		BorderSizePixel = 0,
+	}, content)
+	make("UICorner", { CornerRadius = UDim.new(0, 5) }, card)
 	make("TextLabel", {
 		BackgroundTransparency = 1,
-		Size = UDim2.new(1, -4, 0, 38),
+		Position = UDim2.fromOffset(10, 4),
+		Size = UDim2.new(1, -20, 1, -8),
 		Font = Enum.Font.Gotham,
 		Text = text,
 		TextColor3 = Color3.fromRGB(148, 163, 184),
 		TextSize = 11,
 		TextWrapped = true,
 		TextXAlignment = Enum.TextXAlignment.Left,
-	}, content)
+	}, card)
 end
 
 local function addToggle(label, key, callback)
-	local frame = rowFrame(36)
+	local frame = rowFrame(38)
 	make("TextLabel", {
 		BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(10, 0),
-		Size = UDim2.new(1, -85, 1, 0),
+		Position = UDim2.fromOffset(12, 0),
+		Size = UDim2.new(1, -88, 1, 0),
 		Font = Enum.Font.Gotham,
 		Text = label,
 		TextColor3 = Color3.fromRGB(226, 232, 240),
@@ -899,9 +1228,9 @@ local function addToggle(label, key, callback)
 	}, frame)
 
 	local button = make("TextButton", {
-		Size = UDim2.fromOffset(60, 24),
-		Position = UDim2.new(1, -70, 0.5, -12),
-		BackgroundColor3 = state[key] and accent().Primary or Color3.fromRGB(51, 65, 85),
+		Size = UDim2.fromOffset(62, 24),
+		Position = UDim2.new(1, -72, 0.5, -12),
+		BackgroundColor3 = state[key] and accent().Primary or Color3.fromRGB(45, 56, 75),
 		Text = state[key] and "ON" or "OFF",
 		TextColor3 = Color3.new(1, 1, 1),
 		TextSize = 11,
@@ -916,7 +1245,7 @@ local function addToggle(label, key, callback)
 		end
 		local active = state[key] and true or false
 		button.Text = active and "ON" or "OFF"
-		button.BackgroundColor3 = active and accent().Primary or Color3.fromRGB(51, 65, 85)
+		button.BackgroundColor3 = active and accent().Primary or Color3.fromRGB(45, 56, 75)
 	end
 
 	toggleUpdaters[key] = syncVisual
@@ -933,11 +1262,11 @@ local function addToggle(label, key, callback)
 end
 
 local function addActionButton(label, buttonText, callback)
-	local frame = rowFrame(36)
+	local frame = rowFrame(38)
 	make("TextLabel", {
 		BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(10, 0),
-		Size = UDim2.new(1, -110, 1, 0),
+		Position = UDim2.fromOffset(12, 0),
+		Size = UDim2.new(1, -116, 1, 0),
 		Font = Enum.Font.Gotham,
 		Text = label,
 		TextColor3 = Color3.fromRGB(226, 232, 240),
@@ -946,16 +1275,17 @@ local function addActionButton(label, buttonText, callback)
 	}, frame)
 
 	local button = make("TextButton", {
-		Size = UDim2.fromOffset(88, 24),
-		Position = UDim2.new(1, -98, 0.5, -12),
+		Size = UDim2.fromOffset(92, 24),
+		Position = UDim2.new(1, -102, 0.5, -12),
 		BackgroundColor3 = accent().Soft,
 		Text = buttonText,
-		TextColor3 = Color3.new(1, 1, 1),
+		TextColor3 = accent().Text,
 		TextSize = 11,
 		Font = Enum.Font.GothamBold,
 		BorderSizePixel = 0,
 	}, frame)
 	make("UICorner", { CornerRadius = UDim.new(0, 4) }, button)
+	make("UIStroke", { Color = accent().Primary, Thickness = 1, Transparency = 0.45 }, button)
 
 	button.MouseButton1Click:Connect(function()
 		if callback then
@@ -964,12 +1294,32 @@ local function addActionButton(label, buttonText, callback)
 	end)
 end
 
-local function addInput(label, key, minimum, maximum)
-	local frame = rowFrame(40)
+local function applyConfigSideEffects(key)
+	if key == "WalkSpeed" and state.walkSpeed and humanoid() then
+		humanoid().WalkSpeed = config.WalkSpeed
+	elseif key == "JumpPower" and state.customJumpPower and humanoid() then
+		applyJumpPower(humanoid())
+	elseif key == "VehicleMultiplier" and state.vehicleSpeed then
+		local _, _, seat = currentVehicle()
+		if seat then
+			applyVehicleSpeed(seat)
+		end
+	elseif key == "FieldOfView" and state.customFOV and workspace.CurrentCamera then
+		workspace.CurrentCamera.FieldOfView = config.FieldOfView
+	elseif key == "MenuScale" and uiScale then
+		uiScale.Scale = config.MenuScale
+	end
+end
+
+-- Interactive Slider + Numeric Box Control
+local function addSlider(label, key, minimum, maximum, decimals)
+	decimals = decimals or 0
+	local frame = rowFrame(52)
+
 	make("TextLabel", {
 		BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(10, 0),
-		Size = UDim2.new(1, -125, 1, 0),
+		Position = UDim2.fromOffset(12, 4),
+		Size = UDim2.new(1, -105, 0, 20),
 		Font = Enum.Font.Gotham,
 		Text = label,
 		TextColor3 = Color3.fromRGB(226, 232, 240),
@@ -978,17 +1328,84 @@ local function addInput(label, key, minimum, maximum)
 	}, frame)
 
 	local box = make("TextBox", {
-		Size = UDim2.fromOffset(95, 26),
-		Position = UDim2.new(1, -105, 0.5, -13),
-		BackgroundColor3 = Color3.fromRGB(11, 14, 20),
+		Size = UDim2.fromOffset(74, 20),
+		Position = UDim2.new(1, -84, 0, 5),
+		BackgroundColor3 = Color3.fromRGB(11, 14, 21),
 		Text = tostring(config[key]),
-		TextColor3 = Color3.fromRGB(241, 245, 249),
-		TextSize = 12,
+		TextColor3 = accent().Text,
+		TextSize = 11,
 		Font = Enum.Font.Code,
 		ClearTextOnFocus = false,
 		BorderSizePixel = 0,
 	}, frame)
 	make("UICorner", { CornerRadius = UDim.new(0, 4) }, box)
+
+	local track = make("TextButton", {
+		Position = UDim2.fromOffset(12, 32),
+		Size = UDim2.new(1, -24, 0, 8),
+		BackgroundColor3 = Color3.fromRGB(11, 14, 21),
+		Text = "",
+		AutoButtonColor = false,
+		BorderSizePixel = 0,
+	}, frame)
+	make("UICorner", { CornerRadius = UDim.new(1, 0) }, track)
+
+	local fill = make("Frame", {
+		Size = UDim2.fromScale(math.clamp((config[key] - minimum) / (maximum - minimum), 0, 1), 1),
+		BackgroundColor3 = accent().Primary,
+		BorderSizePixel = 0,
+	}, track)
+	make("UICorner", { CornerRadius = UDim.new(1, 0) }, fill)
+
+	local function setValue(rawVal)
+		local clamped = math.clamp(rawVal, minimum, maximum)
+		if decimals > 0 then
+			local mult = 10 ^ decimals
+			clamped = math.floor(clamped * mult + 0.5) / mult
+		else
+			clamped = math.floor(clamped + 0.5)
+		end
+		config[key] = clamped
+		box.Text = tostring(clamped)
+		local alpha = math.clamp((clamped - minimum) / (maximum - minimum), 0, 1)
+		fill.Size = UDim2.fromScale(alpha, 1)
+		applyConfigSideEffects(key)
+	end
+
+	local sliding = false
+	local function updateFromScreenX(screenX)
+		local absPos = track.AbsolutePosition.X
+		local absWidth = math.max(track.AbsoluteSize.X, 1)
+		local alpha = math.clamp((screenX - absPos) / absWidth, 0, 1)
+		setValue(minimum + alpha * (maximum - minimum))
+	end
+
+	track.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			sliding = true
+			updateFromScreenX(input.Position.X)
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					sliding = false
+				end
+			end)
+		end
+	end)
+
+	local slideConn
+	slideConn = UserInputService.InputChanged:Connect(function(input)
+		if not frame.Parent then
+			if slideConn then
+				slideConn:Disconnect()
+			end
+			return
+		end
+		if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch) then
+			updateFromScreenX(input.Position.X)
+		end
+	end)
 
 	box.FocusLost:Connect(function()
 		local number = tonumber(box.Text)
@@ -996,23 +1413,7 @@ local function addInput(label, key, minimum, maximum)
 			box.Text = tostring(config[key])
 			return
 		end
-		config[key] = math.clamp(number, minimum, maximum)
-		box.Text = tostring(config[key])
-
-		if key == "WalkSpeed" and state.walkSpeed and humanoid() then
-			humanoid().WalkSpeed = config.WalkSpeed
-		elseif key == "JumpPower" and state.customJumpPower and humanoid() then
-			applyJumpPower(humanoid())
-		elseif key == "VehicleMultiplier" and state.vehicleSpeed then
-			local _, _, seat = currentVehicle()
-			if seat then
-				applyVehicleSpeed(seat)
-			end
-		elseif key == "FieldOfView" and state.customFOV and workspace.CurrentCamera then
-			workspace.CurrentCamera.FieldOfView = config.FieldOfView
-		elseif key == "MenuScale" and uiScale then
-			uiScale.Scale = config.MenuScale
-		end
+		setValue(number)
 	end)
 end
 
@@ -1022,7 +1423,7 @@ local function renderPage(name)
 	clearContent()
 
 	if name == "Movement" then
-		heading("CHARACTER")
+		heading("CHARACTER LOCOMOTION")
 		addToggle("WalkSpeed override", "walkSpeed", function(on)
 			local hum = humanoid()
 			if not hum then
@@ -1032,7 +1433,7 @@ local function renderPage(name)
 				hum.WalkSpeed = config.WalkSpeed
 			end
 		end)
-		addInput("WalkSpeed value", "WalkSpeed", 16, 100)
+		addSlider("WalkSpeed value", "WalkSpeed", 16, 120, 0)
 		addToggle("Jump override (Power/Height)", "customJumpPower", function(on)
 			local hum = humanoid()
 			if not hum then
@@ -1041,7 +1442,7 @@ local function renderPage(name)
 			state.customJumpPower = on
 			applyJumpPower(hum)
 		end)
-		addInput("Jump value", "JumpPower", 25, 150)
+		addSlider("Jump value", "JumpPower", 25, 160, 0)
 		addToggle("Infinite Jump", "infiniteJump")
 		addToggle("Noclip", "noclip", function(on)
 			setNoclip(on)
@@ -1050,55 +1451,69 @@ local function renderPage(name)
 		addToggle("Character Fly", "characterFly", function(on)
 			return setCharacterFly(on)
 		end)
-		addInput("Fly speed", "FlySpeed", 10, 150)
-		addToggle("Orbit Player", "orbitPlayer", function(on)
+		addSlider("Fly speed", "FlySpeed", 10, 180, 0)
+		heading("ORBIT & TELEPORT")
+		addToggle("Orbit Nearest Target", "orbitPlayer", function(on)
 			return setOrbitPlayer(on)
 		end)
-		addInput("Orbit radius", "OrbitRadius", 3, 60)
-		addInput("Orbit speed", "OrbitSpeed", 0.5, 25)
-		addInput("Orbit height offset", "OrbitHeight", -10, 20)
-		addActionButton("Teleport to Nearest Target", "TP", function()
+		addSlider("Orbit radius", "OrbitRadius", 3, 60, 1)
+		addSlider("Orbit speed", "OrbitSpeed", 0.5, 25, 1)
+		addSlider("Orbit height offset", "OrbitHeight", -10, 20, 1)
+		addActionButton("Teleport to Nearest Target", "TP Now", function()
 			local myRoot = rootPart()
 			local target = findNearestTarget(nil)
 			if myRoot and target then
 				myRoot.CFrame = target.CFrame + Vector3.new(0, 3, 3)
 			end
 		end)
-		info("Pure client movement: WASD + Space + Left Ctrl for Fly. Works on R6 and R15.")
+		info("WASD + Space + Left Ctrl for Fly. Property spoofing keeps WalkSpeed/Jump/CanCollide masked from local scripts.")
 	elseif name == "Vehicle" then
 		heading("VEHICLE CONTROLS")
-		addInput("Speed multiplier (1–5)", "VehicleMultiplier", 1, 5)
+		addSlider("Speed multiplier", "VehicleMultiplier", 1, 5, 1)
 		addToggle("Vehicle speed", "vehicleSpeed", function(on)
 			return setVehicleSpeed(on)
 		end)
-		addInput("Vehicle fly speed", "VehicleFlySpeed", 20, 180)
+		addSlider("Vehicle fly speed", "VehicleFlySpeed", 20, 200, 0)
 		addToggle("Vehicle Fly", "vehicleFly", function(on)
 			return setVehicleFly(on)
 		end)
-		info("Sit in a VehicleSeat first. Pure client physics; no remote calls.")
+		info("Sit in a VehicleSeat first. MaxSpeed is spoofed to original seat speed when Property Spoof is active.")
 	elseif name == "Combat" then
-		heading("CLIENT TARGETING & TOOLS")
+		heading("TARGETING & FOV CIRCLE")
 		addToggle("Team Check", "teamCheck", function(on)
 			state.teamCheck = on
 			updateESP()
 		end)
 		addToggle("Include TestNPC Targets", "includeTestNPCs")
-		addToggle("Camera Aimbot (Hold RMB)", "cameraAimbot")
 		addToggle("Show FOV Circle", "showFOVCircle", function(on)
+			state.showFOVCircle = on
 			fovCircleFrame.Visible = on
+			syncFovDragState()
 		end)
-		addInput("Aimbot / Silent FOV", "AimbotFOV", 15, 180)
-		addInput("Aimbot smoothness (0.05–1)", "AimbotSmoothness", 0.05, 1)
+		addToggle("Drag FOV Circle (Unlock Position)", "dragFOVCircle", function(on)
+			state.dragFOVCircle = on
+			syncFovDragState()
+		end)
+		addActionButton("Reset FOV Circle to Center", "Center", function()
+			fovCustomPos = nil
+			if fovCircleFrame then
+				fovCircleFrame.Position = UDim2.fromScale(0.5, 0.5)
+			end
+		end)
+		addSlider("Aimbot / Silent FOV", "AimbotFOV", 15, 180, 0)
+		heading("AIM & WEAPON")
+		addToggle("Camera Aimbot (Hold RMB)", "cameraAimbot")
+		addSlider("Aimbot smoothness", "AimbotSmoothness", 0.05, 1, 2)
 		addToggle("Silent Aim (Mouse/Raycast)", "silentAim", function(on)
-			if on and not hasExecutorHooks then
+			if on and not hasHookMetamethod then
 				return false
 			end
 		end)
 		addToggle("Rapid Fire (Hold LMB)", "rapidFire")
-		addInput("Rapid fire delay (sec)", "RapidFireDelay", 0.02, 1)
-		info("Client-only hooks (Mouse & workspace raycasts) + Tool:Activate(). No remotes fired.")
+		addSlider("Rapid fire delay (sec)", "RapidFireDelay", 0.02, 1, 2)
+		info("Enable 'Drag FOV Circle' to reposition the circle anywhere on screen; targeting locks onto the circle's center.")
 	elseif name == "Visuals" then
-		heading("VISUAL TOOLS")
+		heading("ESP & CAMERA")
 		addToggle("Player ESP (Highlight)", "playerESP", function(on)
 			state.playerESP = on
 			updateESP()
@@ -1131,17 +1546,58 @@ local function renderPage(name)
 			end
 			camera.FieldOfView = on and config.FieldOfView or oldFOV
 		end)
-		addInput("Field of View", "FieldOfView", 40, 120)
+		addSlider("Field of View", "FieldOfView", 40, 120, 0)
 		info("Player ESP colors enemies crimson and teammates emerald when Team Check is enabled.")
+	elseif name == "Bypass" then
+		heading("CLIENT ANTI-CHEAT & ADONIS SHIELD")
+		addToggle("Property Spoof (WalkSpeed/Jump/Noclip/FOV)", "acPropertySpoof", function(on)
+			if on and not hasHookMetamethod then
+				return false
+			end
+		end)
+		addToggle("Block Client Kick (player:Kick)", "acBlockKick", function(on)
+			if on and not hasHookMetamethod then
+				return false
+			end
+		end)
+		addToggle("Filter AC Detection Remotes", "acFilterRemotes", function(on)
+			if on and not hasHookMetamethod then
+				return false
+			end
+		end)
+		addToggle("Neutralize Adonis Client Detectors (GC)", "acAdonisNeutralize", function(on)
+			if on then
+				if not hasGetGC or type(hookfunction) ~= "function" then
+					return false
+				end
+				neutralizeAdonisDetectors()
+			end
+		end)
+		addActionButton("Scan & Neutralize Adonis Now", "Scan GC", function(btn)
+			local hits = neutralizeAdonisDetectors()
+			btn.Text = "Hits: " .. tostring(hits)
+			task.delay(1.5, function()
+				if btn and btn.Parent then
+					btn.Text = "Scan GC"
+				end
+			end)
+		end)
+		info(string.format(
+			"Telemetry — Spoofed Reads: %d | Blocked Kicks: %d | Filtered Remotes: %d | GC Hooks: %d",
+			bypassStats.spoofedReads,
+			bypassStats.blockedKicks,
+			bypassStats.blockedRemotes,
+			bypassStats.neutralizedFuncs
+		))
 	elseif name == "Settings" then
 		heading("MENU & RUNTIME SETTINGS")
-		addInput("Menu scale (0.85–1.25)", "MenuScale", 0.85, 1.25)
+		addSlider("Menu scale", "MenuScale", 0.85, 1.25, 2)
 		addActionButton("Toggle key: " .. config.ToggleKey.Name, "Cycle Key", function(btn)
 			config.ToggleKey = (config.ToggleKey == Enum.KeyCode.Return) and Enum.KeyCode.Insert or Enum.KeyCode.Return
 			btn.Parent:FindFirstChildOfClass("TextLabel").Text = "Toggle key: " .. config.ToggleKey.Name
 		end)
 		addActionButton("Accent: " .. config.AccentPreset, "Cycle Accent", function(btn)
-			local order = { "Cobalt", "Crimson", "Emerald" }
+			local order = { "Cobalt", "Crimson", "Emerald", "Amethyst" }
 			local idx = table.find(order, config.AccentPreset) or 1
 			config.AccentPreset = order[(idx % #order) + 1]
 			btn.Parent:FindFirstChildOfClass("TextLabel").Text = "Accent: " .. config.AccentPreset
@@ -1160,7 +1616,9 @@ local function renderPage(name)
 			state.playerESP = false
 			state.npcESP = false
 			state.showFOVCircle = false
+			state.dragFOVCircle = false
 			fovCircleFrame.Visible = false
+			syncFovDragState()
 			state.cameraAimbot = false
 			state.silentAim = false
 			state.rapidFire = false
@@ -1186,21 +1644,27 @@ local function renderPage(name)
 				cleanupAll()
 			end
 		end)
-		info("Host: " .. (usingCoreGui and "CoreGui" or "PlayerGui") .. " | Hooks: " .. (hasExecutorHooks and "Active" or "None") .. " | Zero remotes.")
+		info(string.format(
+			"Host: %s | hookmetamethod: %s | newcclosure: %s | getgc: %s",
+			guiHostName,
+			hasHookMetamethod and "YES" or "NO",
+			hasNewCClosure and "YES" or "NO",
+			hasGetGC and "YES" or "NO"
+		))
 	end
 end
 
 local function addNavButton(label)
 	local button = make("TextButton", {
-		Size = UDim2.new(1, 0, 0, 34),
-		BackgroundColor3 = Color3.fromRGB(24, 30, 42),
+		Size = UDim2.new(1, 0, 0, 35),
+		BackgroundColor3 = Color3.fromRGB(21, 27, 38),
 		Text = label,
-		TextColor3 = Color3.fromRGB(203, 213, 225),
+		TextColor3 = Color3.fromRGB(186, 198, 214),
 		TextSize = 12,
 		Font = Enum.Font.GothamSemibold,
 		BorderSizePixel = 0,
 	}, sidebar)
-	make("UICorner", { CornerRadius = UDim.new(0, 4) }, button)
+	make("UICorner", { CornerRadius = UDim.new(0, 5) }, button)
 	navButtons[label] = button
 	button.MouseButton1Click:Connect(function()
 		renderPage(label)
@@ -1211,11 +1675,12 @@ addNavButton("Movement")
 addNavButton("Vehicle")
 addNavButton("Combat")
 addNavButton("Visuals")
+addNavButton("Bypass")
 addNavButton("Settings")
 renderPage("Movement")
 applyTheme()
 
--- Drag window by its title bar.
+-- Drag window by its title bar
 do
 	local dragging = false
 	local dragInput
@@ -1243,7 +1708,7 @@ do
 		end
 	end)
 
-	UserInputService.InputChanged:Connect(function(input)
+	addConnection(UserInputService.InputChanged:Connect(function(input)
 		if dragging and (input == dragInput or input.UserInputType == Enum.UserInputType.Touch) then
 			local delta = input.Position - dragStart
 			main.Position = UDim2.new(
@@ -1253,7 +1718,7 @@ do
 				startPosition.Y.Offset + delta.Y
 			)
 		end
-	end)
+	end))
 end
 
 closeButton.MouseButton1Click:Connect(function()
@@ -1408,10 +1873,28 @@ addConnection(RunService.RenderStepped:Connect(function(dt)
 		statusLabel.Text = string.format("FPS:%d | %s", math.clamp(math.floor(1 / dt + 0.5), 1, 999), activePage:upper())
 	end
 
+	if bypassBadgeLabel then
+		local totalBlocked = bypassStats.blockedKicks + bypassStats.blockedRemotes + bypassStats.neutralizedFuncs
+		if totalBlocked > 0 then
+			bypassBadgeLabel.Text = string.format("SHIELD: %d BLOCKED", totalBlocked)
+		end
+	end
+
 	local camera = workspace.CurrentCamera
 	if fovCircleFrame and fovCircleFrame.Visible and camera then
 		local diameter = getFovRadiusPx(camera) * 2
 		fovCircleFrame.Size = UDim2.fromOffset(diameter, diameter)
+		if fovCustomPos then
+			fovCircleFrame.Position = fovCustomPos
+		else
+			fovCircleFrame.Position = UDim2.fromScale(0.5, 0.5)
+		end
+
+		-- Highlight FOV ring when a valid target is inside the circle
+		local lockedTarget = (state.cameraAimbot or state.silentAim) and findNearestTarget(config.AimbotFOV) or nil
+		if fovStroke then
+			fovStroke.Color = lockedTarget and Color3.fromRGB(244, 63, 94) or accent().Primary
+		end
 	end
 
 	if not state.cameraAimbot then
@@ -1509,6 +1992,7 @@ cleanupAll = function()
 	state.playerESP = false
 	state.npcESP = false
 	state.showFOVCircle = false
+	state.dragFOVCircle = false
 	state.cameraAimbot = false
 	state.silentAim = false
 	state.rapidFire = false
