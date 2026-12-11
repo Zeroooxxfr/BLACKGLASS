@@ -1,4 +1,4 @@
--- BLACKGLASS v2 | Pure Client Executor Script
+-- BLACKGLASS v2.1 | Low-Overhead Pure Client Executor Script
 -- Safe to re-execute: cleans up any prior BLACKGLASS instance before mounting.
 
 local getGlobalEnv = (type(getgenv) == "function") and getgenv or function()
@@ -115,10 +115,9 @@ local state = {
 	rapidFire = false,
 	spectating = false,
 	-- Anti-cheat / Adonis mitigation toggles
-	acPropertySpoof = true,
+	acPropertySpoof = false,
 	acBlockKick = true,
-	acFilterRemotes = true,
-	acAdonisNeutralize = false,
+	acFilterRemotes = false,
 }
 
 local bypassStats = {
@@ -140,7 +139,7 @@ local oldFOV = initialCamera and initialCamera.FieldOfView or 70
 local cleanedUp = false
 local gui
 local fovCircleFrame, fovStroke, fovDragHandle
-local fovCustomPos = nil -- UDim2 when dragged off-center; nil = screen center
+local fovCustomPos = nil
 local main, mainStroke, titleLabel, statusLabel, bypassBadgeLabel, uiScale
 local navButtons = {}
 local activePage = "Movement"
@@ -149,12 +148,21 @@ local orbitAttachment, orbitVelocity
 local orbitAngle = 0
 local vehicleAttachment, vehicleVelocity
 local lastRapidFireTick = 0
+local lastFovCheckTick = 0
+local lastStatusTick = 0
+local fovHasTarget = false
 local seatBaseMaxSpeed = {}
+local cachedCharParts = {}
 local savedPartCollide = {}
 local toggleUpdaters = {}
 local espHighlights = {}
 local connections = {}
 local cleanupAll
+
+-- Direct instance caches for O(1) hook checks (no IsA / IsDescendantOf in hot path)
+local activeHumanoid = nil
+local activeCamera = initialCamera
+local activeMouse = player:GetMouse()
 
 local function accent()
 	return ACCENT_PRESETS[config.AccentPreset] or ACCENT_PRESETS.Cobalt
@@ -179,8 +187,12 @@ local function character()
 end
 
 local function humanoid()
+	if activeHumanoid and activeHumanoid.Parent then
+		return activeHumanoid
+	end
 	local model = character()
-	return model and model:FindFirstChildOfClass("Humanoid")
+	activeHumanoid = model and model:FindFirstChildOfClass("Humanoid") or nil
+	return activeHumanoid
 end
 
 local function rootPart()
@@ -255,6 +267,32 @@ local function getFovCenterPx(camera)
 	return Vector2.zero
 end
 
+local function evaluateModelTarget(model, myRoot, camera, maxScreenFovDeg, fovCenter, maxPx, bestPart, bestScore)
+	if not model or model == character() then
+		return bestPart, bestScore
+	end
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	local aimPart = getAimPart(model)
+	local alive = (not hum) or (hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Dead)
+	if alive and aimPart then
+		if maxScreenFovDeg and camera then
+			local screenPos, onScreen = camera:WorldToViewportPoint(aimPart.Position)
+			if onScreen and screenPos.Z > 0 then
+				local pxDist = (Vector2.new(screenPos.X, screenPos.Y) - fovCenter).Magnitude
+				if pxDist <= maxPx and pxDist < bestScore then
+					return aimPart, pxDist
+				end
+			end
+		else
+			local worldDist = (aimPart.Position - myRoot.Position).Magnitude
+			if worldDist < bestScore then
+				return aimPart, worldDist
+			end
+		end
+	end
+	return bestPart, bestScore
+end
+
 local function findNearestTarget(maxScreenFovDeg)
 	local myRoot = rootPart()
 	local camera = workspace.CurrentCamera
@@ -264,41 +302,23 @@ local function findNearestTarget(maxScreenFovDeg)
 
 	local bestPart = nil
 	local bestScore = math.huge
-	local fovCenter = getFovCenterPx(camera)
+	local fovCenter = maxScreenFovDeg and getFovCenterPx(camera) or Vector2.zero
+	local maxPx = maxScreenFovDeg and getFovRadiusPx(camera) or 0
 
-	local candidateModels = {}
 	for _, other in ipairs(Players:GetPlayers()) do
 		if isEnemyPlayer(other) and other.Character then
-			table.insert(candidateModels, other.Character)
-		end
-	end
-	if state.includeTestNPCs then
-		for _, tagged in ipairs(CollectionService:GetTagged("TestNPC")) do
-			if tagged:IsA("Model") and tagged ~= character() then
-				table.insert(candidateModels, tagged)
-			end
+			bestPart, bestScore = evaluateModelTarget(
+				other.Character, myRoot, camera, maxScreenFovDeg, fovCenter, maxPx, bestPart, bestScore
+			)
 		end
 	end
 
-	for _, model in ipairs(candidateModels) do
-		local hum = model:FindFirstChildOfClass("Humanoid")
-		local aimPart = getAimPart(model)
-		local alive = (not hum) or (hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Dead)
-		if alive and aimPart then
-			local worldDist = (aimPart.Position - myRoot.Position).Magnitude
-			if maxScreenFovDeg and camera then
-				local screenPos, onScreen = camera:WorldToViewportPoint(aimPart.Position)
-				if onScreen and screenPos.Z > 0 then
-					local pxDist = (Vector2.new(screenPos.X, screenPos.Y) - fovCenter).Magnitude
-					local maxPx = getFovRadiusPx(camera)
-					if pxDist <= maxPx and pxDist < bestScore then
-						bestScore = pxDist
-						bestPart = aimPart
-					end
-				end
-			elseif worldDist < bestScore then
-				bestScore = worldDist
-				bestPart = aimPart
+	if state.includeTestNPCs then
+		for _, tagged in ipairs(CollectionService:GetTagged("TestNPC")) do
+			if tagged:IsA("Model") then
+				bestPart, bestScore = evaluateModelTarget(
+					tagged, myRoot, camera, maxScreenFovDeg, fovCenter, maxPx, bestPart, bestScore
+				)
 			end
 		end
 	end
@@ -534,17 +554,31 @@ local function setVehicleSpeed(enabled)
 	return true
 end
 
-local function applyNoclipStep()
-	local model = character()
+local function rebuildCachedCharParts(model)
+	table.clear(cachedCharParts)
+	table.clear(savedPartCollide)
 	if not model then
 		return
 	end
-	for _, part in ipairs(model:GetDescendants()) do
-		if part:IsA("BasePart") then
+	for _, desc in ipairs(model:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			table.insert(cachedCharParts, desc)
+		end
+	end
+end
+
+local function applyNoclipStep()
+	for i = #cachedCharParts, 1, -1 do
+		local part = cachedCharParts[i]
+		if not part or not part.Parent then
+			table.remove(cachedCharParts, i)
+		else
 			if savedPartCollide[part] == nil then
 				savedPartCollide[part] = part.CanCollide
 			end
-			part.CanCollide = false
+			if part.CanCollide then
+				part.CanCollide = false
+			end
 		end
 	end
 end
@@ -564,6 +598,9 @@ local function setNoclip(enabled)
 	state.noclip = enabled
 	refreshToggle("noclip")
 	if enabled then
+		if #cachedCharParts == 0 then
+			rebuildCachedCharParts(character())
+		end
 		applyNoclipStep()
 	else
 		restoreNoclipParts()
@@ -646,43 +683,64 @@ local function updateESP()
 	end
 end
 
--- Adonis & Client Anti-Cheat GC Neutralizer
-local function neutralizeAdonisDetectors()
-	if not hasGetGC or type(hookfunction) ~= "function" then
-		return 0
+-- Non-blocking, chunked GC scan (prevents game freeze)
+local gcScanRunning = false
+local function scanAndNeutralizeAdonisAsync(onComplete)
+	if gcScanRunning then
+		return
 	end
-	local count = 0
-	pcall(function()
-		for _, obj in ipairs(getgc(true)) do
-			if type(obj) == "table" then
-				local detectedFn = rawget(obj, "Detected")
-				local killFn = rawget(obj, "Kill")
-				if type(detectedFn) == "function" and type(killFn) == "function" then
-					pcall(function()
-						hookfunction(detectedFn, wrapClosure(function(action, info, noCrash)
-							if action ~= "_" then
-								bypassStats.neutralizedFuncs += 1
+	if not hasGetGC or type(hookfunction) ~= "function" then
+		if onComplete then
+			onComplete(0)
+		end
+		return
+	end
+	gcScanRunning = true
+	task.spawn(function()
+		local hits = 0
+		local ok, gcList = pcall(getgc, false)
+		if ok and type(gcList) == "table" then
+			local total = #gcList
+			for i = 1, total do
+				if cleanedUp then
+					break
+				end
+				local fn = gcList[i]
+				if type(fn) == "function" and (type(islclosure) ~= "function" or islclosure(fn)) then
+					local infoOk, fnInfo = pcall(debug.getinfo, fn)
+					if infoOk and type(fnInfo) == "table" and type(fnInfo.source) == "string" then
+						local srcLower = string.lower(fnInfo.source)
+						if string.find(srcLower, "adonis", 1, true) or string.find(srcLower, "anticheat", 1, true) then
+							local nameLower = string.lower(tostring(fnInfo.name or ""))
+							if nameLower == "detected" or nameLower == "kill" then
+								pcall(function()
+									hookfunction(fn, wrapClosure(function(action)
+										if action ~= "_" then
+											bypassStats.neutralizedFuncs += 1
+										end
+										return true
+									end))
+									hits += 1
+								end)
 							end
-							return true
-						end))
-						count += 1
-					end)
-					pcall(function()
-						hookfunction(killFn, wrapClosure(function()
-							bypassStats.neutralizedFuncs += 1
-							return
-						end))
-						count += 1
-					end)
+						end
+					end
+				end
+				-- Yield every 450 functions so the frame budget stays under 2ms
+				if i % 450 == 0 then
+					task.wait()
 				end
 			end
 		end
+		bypassStats.neutralizedFuncs += hits
+		gcScanRunning = false
+		if onComplete then
+			onComplete(hits)
+		end
 	end)
-	bypassStats.neutralizedFuncs += count
-	return count
 end
 
--- Suspicious remote payload classifier (Adonis / generic client AC reports)
+-- Suspicious remote payload classifier
 local SUSPICIOUS_REMOTE_TOKENS = {
 	"adonis",
 	"anticheat",
@@ -690,17 +748,7 @@ local SUSPICIOUS_REMOTE_TOKENS = {
 	"exploit",
 	"detection",
 	"detected",
-	"cheat",
 	"tamper",
-	"fly",
-	"noclip",
-	"walkspeed",
-	"jumppower",
-	"cframe",
-	"bodyvelocity",
-	"linearvelocity",
-	"dex",
-	"hook",
 	"kick",
 	"ban",
 }
@@ -712,7 +760,7 @@ local function isSuspiciousRemoteCall(remote, args)
 			return true
 		end
 	end
-	for i = 1, math.min(#args, 4) do
+	for i = 1, math.min(#args, 3) do
 		local v = args[i]
 		if type(v) == "string" then
 			local strLower = string.lower(v)
@@ -726,7 +774,7 @@ local function isSuspiciousRemoteCall(remote, args)
 	return false
 end
 
--- Combined Metamethod Hooks (Property Spoofing + Kick/Remote Guard + Silent Aim)
+-- Ultra-lightweight Metamethod Hooks (O(1) fast-exit when idle)
 if hasHookMetamethod then
 	local oldIndex
 	local oldNamecall
@@ -741,98 +789,96 @@ if hasHookMetamethod then
 
 	pcall(function()
 		oldIndex = hookmetamethod(game, "__index", wrapClosure(function(self, key)
-			if not cleanedUp and not checkcaller() and typeof(self) == "Instance" then
-				local keyStr = tostring(key)
+			if cleanedUp or (not state.acPropertySpoof and not state.silentAim) or checkcaller() then
+				return oldIndex(self, key)
+			end
 
-				-- 1. Anti-Cheat Property Spoofing for non-executor game scripts
-				if state.acPropertySpoof then
-					local myChar = character()
-					if myChar and self:IsA("Humanoid") and self:IsDescendantOf(myChar) then
-						if keyStr == "WalkSpeed" and state.walkSpeed then
-							bypassStats.spoofedReads += 1
-							return DEFAULT_WALK_SPEED
-						elseif keyStr == "JumpPower" and state.customJumpPower then
-							bypassStats.spoofedReads += 1
-							return DEFAULT_JUMP_POWER
-						elseif keyStr == "JumpHeight" and state.customJumpPower then
-							bypassStats.spoofedReads += 1
-							return DEFAULT_JUMP_HEIGHT
-						elseif keyStr == "PlatformStand" and state.characterFly then
-							bypassStats.spoofedReads += 1
-							return false
-						end
-					elseif myChar and self:IsA("BasePart") and self:IsDescendantOf(myChar) then
-						if keyStr == "CanCollide" and state.noclip and savedPartCollide[self] ~= nil then
-							bypassStats.spoofedReads += 1
-							return savedPartCollide[self]
-						end
-					elseif self:IsA("Camera") and self == workspace.CurrentCamera then
-						if keyStr == "FieldOfView" and state.customFOV then
-							bypassStats.spoofedReads += 1
-							return oldFOV
-						end
-					elseif self:IsA("VehicleSeat") and seatBaseMaxSpeed[self] ~= nil then
-						if keyStr == "MaxSpeed" and state.vehicleSpeed then
-							bypassStats.spoofedReads += 1
-							return seatBaseMaxSpeed[self]
-						end
+			-- 1. O(1) Direct-reference Property Spoof
+			if state.acPropertySpoof then
+				if self == activeHumanoid then
+					if key == "WalkSpeed" and state.walkSpeed then
+						bypassStats.spoofedReads += 1
+						return DEFAULT_WALK_SPEED
+					elseif key == "JumpPower" and state.customJumpPower then
+						bypassStats.spoofedReads += 1
+						return DEFAULT_JUMP_POWER
+					elseif key == "JumpHeight" and state.customJumpPower then
+						bypassStats.spoofedReads += 1
+						return DEFAULT_JUMP_HEIGHT
+					elseif key == "PlatformStand" and state.characterFly then
+						bypassStats.spoofedReads += 1
+						return false
 					end
+				elseif state.noclip and key == "CanCollide" and savedPartCollide[self] ~= nil then
+					bypassStats.spoofedReads += 1
+					return savedPartCollide[self]
+				elseif self == activeCamera and key == "FieldOfView" and state.customFOV then
+					bypassStats.spoofedReads += 1
+					return oldFOV
+				elseif state.vehicleSpeed and key == "MaxSpeed" and seatBaseMaxSpeed[self] ~= nil then
+					bypassStats.spoofedReads += 1
+					return seatBaseMaxSpeed[self]
 				end
+			end
 
-				-- 2. Silent Aim Mouse redirection
-				if state.silentAim and self:IsA("Mouse") then
+			-- 2. Silent Aim Mouse redirection (O(1) self == activeMouse check)
+			if state.silentAim and self == activeMouse then
+				if key == "Hit" or key == "hit" then
 					local targetPos = getSilentTargetPos()
 					if targetPos then
-						local lowerKey = string.lower(keyStr)
-						if lowerKey == "hit" then
-							return CFrame.new(targetPos)
-						elseif lowerKey == "unitray" then
-							local realRay = oldIndex(self, key)
-							if typeof(realRay) == "Ray" and realRay.Origin.Magnitude > 0 then
-								local dir = (targetPos - realRay.Origin)
-								if dir.Magnitude > 1e-4 then
-									return Ray.new(realRay.Origin, dir.Unit)
-								end
+						return CFrame.new(targetPos)
+					end
+				elseif key == "UnitRay" or key == "unitRay" then
+					local targetPos = getSilentTargetPos()
+					if targetPos then
+						local realRay = oldIndex(self, key)
+						if typeof(realRay) == "Ray" and realRay.Origin.Magnitude > 0 then
+							local dir = (targetPos - realRay.Origin)
+							if dir.Magnitude > 1e-4 then
+								return Ray.new(realRay.Origin, dir.Unit)
 							end
 						end
 					end
 				end
 			end
+
 			return oldIndex(self, key)
 		end))
 	end)
 
 	pcall(function()
 		oldNamecall = hookmetamethod(game, "__namecall", wrapClosure(function(self, ...)
-			if not cleanedUp and not checkcaller() and typeof(self) == "Instance" then
-				local method = getnamecallmethod()
+			if cleanedUp or (not state.acBlockKick and not state.acFilterRemotes and not state.silentAim) or checkcaller() then
+				return oldNamecall(self, ...)
+			end
 
-				-- 1. Client Kick Blocker
-				if state.acBlockKick and self == player and (method == "Kick" or method == "kick") then
-					bypassStats.blockedKicks += 1
-					return nil
-				end
+			local method = getnamecallmethod()
 
-				-- 2. Suspicious Anti-Cheat Remote Filter
-				if state.acFilterRemotes
-					and (method == "FireServer" or method == "InvokeServer")
-					and (self:IsA("RemoteEvent") or self:IsA("RemoteFunction")) then
-					local args = { ... }
-					if isSuspiciousRemoteCall(self, args) then
-						bypassStats.blockedRemotes += 1
-						if method == "InvokeServer" then
-							return nil
-						end
-						return
+			-- 1. Client Kick Blocker
+			if state.acBlockKick and self == player and (method == "Kick" or method == "kick") then
+				bypassStats.blockedKicks += 1
+				return nil
+			end
+
+			-- 2. Suspicious Anti-Cheat Remote Filter
+			if state.acFilterRemotes and (method == "FireServer" or method == "InvokeServer") then
+				local args = { ... }
+				if isSuspiciousRemoteCall(self, args) then
+					bypassStats.blockedRemotes += 1
+					if method == "InvokeServer" then
+						return nil
 					end
+					return
 				end
+			end
 
-				-- 3. Silent Aim Workspace Raycast redirection
-				if state.silentAim and self == workspace then
+			-- 3. Silent Aim Workspace Raycast redirection
+			if state.silentAim and self == workspace then
+				if method == "Raycast" then
 					local targetPos = getSilentTargetPos()
 					if targetPos then
 						local args = { ... }
-						if method == "Raycast" and typeof(args[1]) == "Vector3" and typeof(args[2]) == "Vector3" then
+						if typeof(args[1]) == "Vector3" and typeof(args[2]) == "Vector3" then
 							local origin = args[1]
 							local len = math.max(args[2].Magnitude, 1)
 							local dir = (targetPos - origin)
@@ -840,8 +886,13 @@ if hasHookMetamethod then
 								args[2] = dir.Unit * len
 								return oldNamecall(self, table.unpack(args))
 							end
-						elseif (method == "FindPartOnRay" or method == "FindPartOnRayWithIgnoreList" or method == "FindPartOnRayWithWhitelist")
-							and typeof(args[1]) == "Ray" then
+						end
+					end
+				elseif method == "FindPartOnRay" or method == "FindPartOnRayWithIgnoreList" or method == "FindPartOnRayWithWhitelist" then
+					local targetPos = getSilentTargetPos()
+					if targetPos then
+						local args = { ... }
+						if typeof(args[1]) == "Ray" then
 							local ray = args[1]
 							local len = math.max(ray.Direction.Magnitude, 1)
 							local dir = (targetPos - ray.Origin)
@@ -853,6 +904,7 @@ if hasHookMetamethod then
 					end
 				end
 			end
+
 			return oldNamecall(self, ...)
 		end))
 	end)
@@ -951,7 +1003,7 @@ local function syncFovDragState()
 	fovDragHandle.Visible = state.showFOVCircle and state.dragFOVCircle
 end
 
--- Enable dragging the FOV circle via either the circle area (when unlocked) or its drag pill
+-- Enable dragging the FOV circle
 do
 	local draggingFov = false
 	local fovDragStart
@@ -995,7 +1047,7 @@ do
 	end))
 end
 
--- Main Window Shell (Upgraded Glass / Slate Theme)
+-- Main Window Shell
 main = make("Frame", {
 	Name = randomTag(),
 	Size = UDim2.fromOffset(660, 470),
@@ -1015,7 +1067,6 @@ local titleBar = make("Frame", {
 }, main)
 make("UICorner", { CornerRadius = UDim.new(0, 8) }, titleBar)
 
--- Bottom hairline divider under titleBar
 make("Frame", {
 	Size = UDim2.new(1, 0, 0, 1),
 	Position = UDim2.new(0, 0, 1, -1),
@@ -1036,7 +1087,7 @@ titleLabel = make("TextLabel", {
 	Position = UDim2.fromOffset(30, 0),
 	Size = UDim2.new(0.42, 0, 1, 0),
 	Font = Enum.Font.GothamBold,
-	Text = "BLACKGLASS  //  V2",
+	Text = "BLACKGLASS  //  V2.1",
 	TextColor3 = Color3.fromRGB(241, 245, 249),
 	TextSize = 13,
 	TextXAlignment = Enum.TextXAlignment.Left,
@@ -1047,7 +1098,7 @@ bypassBadgeLabel = make("TextLabel", {
 	Position = UDim2.new(0.42, 0, 0.5, -11),
 	Size = UDim2.fromOffset(140, 22),
 	Font = Enum.Font.Code,
-	Text = hasHookMetamethod and "SHIELD: ARMED" or "SHIELD: BASIC",
+	Text = hasHookMetamethod and "SHIELD: READY" or "SHIELD: BASIC",
 	TextColor3 = hasHookMetamethod and Color3.fromRGB(52, 211, 153) or Color3.fromRGB(251, 191, 36),
 	TextSize = 10,
 	BorderSizePixel = 0,
@@ -1466,7 +1517,7 @@ local function renderPage(name)
 				myRoot.CFrame = target.CFrame + Vector3.new(0, 3, 3)
 			end
 		end)
-		info("WASD + Space + Left Ctrl for Fly. Property spoofing keeps WalkSpeed/Jump/CanCollide masked from local scripts.")
+		info("WASD + Space + Left Ctrl for Fly. Enable Property Spoof in Bypass if a game checks WalkSpeed/Jump.")
 	elseif name == "Vehicle" then
 		heading("VEHICLE CONTROLS")
 		addSlider("Speed multiplier", "VehicleMultiplier", 1, 5, 1)
@@ -1477,7 +1528,7 @@ local function renderPage(name)
 		addToggle("Vehicle Fly", "vehicleFly", function(on)
 			return setVehicleFly(on)
 		end)
-		info("Sit in a VehicleSeat first. MaxSpeed is spoofed to original seat speed when Property Spoof is active.")
+		info("Sit in a VehicleSeat first. Pure client physics; zero remotes.")
 	elseif name == "Combat" then
 		heading("TARGETING & FOV CIRCLE")
 		addToggle("Team Check", "teamCheck", function(on)
@@ -1550,12 +1601,12 @@ local function renderPage(name)
 		info("Player ESP colors enemies crimson and teammates emerald when Team Check is enabled.")
 	elseif name == "Bypass" then
 		heading("CLIENT ANTI-CHEAT & ADONIS SHIELD")
-		addToggle("Property Spoof (WalkSpeed/Jump/Noclip/FOV)", "acPropertySpoof", function(on)
+		addToggle("Block Client Kick (player:Kick)", "acBlockKick", function(on)
 			if on and not hasHookMetamethod then
 				return false
 			end
 		end)
-		addToggle("Block Client Kick (player:Kick)", "acBlockKick", function(on)
+		addToggle("Property Spoof (WalkSpeed/Jump/Noclip/FOV)", "acPropertySpoof", function(on)
 			if on and not hasHookMetamethod then
 				return false
 			end
@@ -1565,20 +1616,19 @@ local function renderPage(name)
 				return false
 			end
 		end)
-		addToggle("Neutralize Adonis Client Detectors (GC)", "acAdonisNeutralize", function(on)
-			if on then
-				if not hasGetGC or type(hookfunction) ~= "function" then
-					return false
-				end
-				neutralizeAdonisDetectors()
+		addActionButton("Scan & Neutralize Adonis (Async)", "Scan GC", function(btn)
+			if gcScanRunning then
+				return
 			end
-		end)
-		addActionButton("Scan & Neutralize Adonis Now", "Scan GC", function(btn)
-			local hits = neutralizeAdonisDetectors()
-			btn.Text = "Hits: " .. tostring(hits)
-			task.delay(1.5, function()
+			btn.Text = "Scanning..."
+			scanAndNeutralizeAdonisAsync(function(hits)
 				if btn and btn.Parent then
-					btn.Text = "Scan GC"
+					btn.Text = "Hits: " .. tostring(hits)
+					task.delay(1.5, function()
+						if btn and btn.Parent then
+							btn.Text = "Scan GC"
+						end
+					end)
 				end
 			end)
 		end)
@@ -1869,31 +1919,39 @@ addConnection(RunService.Heartbeat:Connect(function(dt)
 end))
 
 addConnection(RunService.RenderStepped:Connect(function(dt)
-	if statusLabel and dt and dt > 0 then
-		statusLabel.Text = string.format("FPS:%d | %s", math.clamp(math.floor(1 / dt + 0.5), 1, 999), activePage:upper())
-	end
+	local now = os.clock()
+	local camera = workspace.CurrentCamera
+	activeCamera = camera
 
-	if bypassBadgeLabel then
-		local totalBlocked = bypassStats.blockedKicks + bypassStats.blockedRemotes + bypassStats.neutralizedFuncs
-		if totalBlocked > 0 then
-			bypassBadgeLabel.Text = string.format("SHIELD: %d BLOCKED", totalBlocked)
+	-- Throttle HUD text updates to 4 Hz
+	if now - lastStatusTick >= 0.25 then
+		lastStatusTick = now
+		if statusLabel and dt and dt > 0 then
+			statusLabel.Text = string.format("FPS:%d | %s", math.clamp(math.floor(1 / dt + 0.5), 1, 999), activePage:upper())
+		end
+		if bypassBadgeLabel then
+			local totalBlocked = bypassStats.blockedKicks + bypassStats.blockedRemotes + bypassStats.neutralizedFuncs
+			if totalBlocked > 0 then
+				bypassBadgeLabel.Text = string.format("SHIELD: %d BLOCKED", totalBlocked)
+			end
 		end
 	end
 
-	local camera = workspace.CurrentCamera
 	if fovCircleFrame and fovCircleFrame.Visible and camera then
 		local diameter = getFovRadiusPx(camera) * 2
 		fovCircleFrame.Size = UDim2.fromOffset(diameter, diameter)
-		if fovCustomPos then
-			fovCircleFrame.Position = fovCustomPos
-		else
-			fovCircleFrame.Position = UDim2.fromScale(0.5, 0.5)
+		fovCircleFrame.Position = fovCustomPos or UDim2.fromScale(0.5, 0.5)
+
+		-- Throttle FOV lock color check to ~15 Hz
+		if (state.cameraAimbot or state.silentAim) and (now - lastFovCheckTick >= 0.065) then
+			lastFovCheckTick = now
+			fovHasTarget = findNearestTarget(config.AimbotFOV) ~= nil
+		elseif not state.cameraAimbot and not state.silentAim then
+			fovHasTarget = false
 		end
 
-		-- Highlight FOV ring when a valid target is inside the circle
-		local lockedTarget = (state.cameraAimbot or state.silentAim) and findNearestTarget(config.AimbotFOV) or nil
 		if fovStroke then
-			fovStroke.Color = lockedTarget and Color3.fromRGB(244, 63, 94) or accent().Primary
+			fovStroke.Color = fovHasTarget and Color3.fromRGB(244, 63, 94) or accent().Primary
 		end
 	end
 
@@ -1916,8 +1974,25 @@ addConnection(RunService.RenderStepped:Connect(function(dt)
 	camera.CFrame = camera.CFrame:Lerp(goal, alpha)
 end))
 
+local function setupCharacterCache(charModel)
+	activeHumanoid = nil
+	rebuildCachedCharParts(charModel)
+	if not charModel then
+		return
+	end
+	addConnection(charModel.DescendantAdded:Connect(function(desc)
+		if desc:IsA("BasePart") then
+			table.insert(cachedCharParts, desc)
+		elseif desc:IsA("Humanoid") then
+			activeHumanoid = desc
+		end
+	end))
+end
+
+setupCharacterCache(character())
+
 addConnection(player.CharacterAdded:Connect(function(newCharacter)
-	table.clear(savedPartCollide)
+	setupCharacterCache(newCharacter)
 	destroyFly()
 	destroyOrbit()
 	destroyVehicleFly()
@@ -1925,6 +2000,7 @@ addConnection(player.CharacterAdded:Connect(function(newCharacter)
 
 	local hum = newCharacter:WaitForChild("Humanoid", 5)
 	if hum and hum:IsA("Humanoid") then
+		activeHumanoid = hum
 		if state.walkSpeed then
 			hum.WalkSpeed = config.WalkSpeed
 		end
@@ -1996,6 +2072,9 @@ cleanupAll = function()
 	state.cameraAimbot = false
 	state.silentAim = false
 	state.rapidFire = false
+	state.acPropertySpoof = false
+	state.acBlockKick = false
+	state.acFilterRemotes = false
 
 	restoreSpectate()
 	destroyFly()
@@ -2003,6 +2082,7 @@ cleanupAll = function()
 	destroyVehicleFly()
 	restoreAllSeatMaxSpeeds()
 	restoreNoclipParts()
+	table.clear(cachedCharParts)
 
 	for _, connection in ipairs(connections) do
 		pcall(function()
