@@ -1,4 +1,4 @@
--- BLACKGLASS v3.6 | Unslop Tabbed UI + ESP Preview + Upgraded Silent Aim + Full Existing Features
+-- BLACKGLASS v3.7 | Unslop Tabbed UI + ESP Preview + Upgraded Silent Aim + Lint/Type-Safe Returns
 
 local getGlobalEnv = (type(getgenv) == "function") and getgenv or function()
 	return _G
@@ -6,7 +6,9 @@ end
 
 local globalEnv = getGlobalEnv()
 if type(globalEnv.BLACKGLASS_CLEANUP) == "function" then
-	pcall(globalEnv.BLACKGLASS_CLEANUP)
+	pcall(function()
+		globalEnv.BLACKGLASS_CLEANUP()
+	end)
 	globalEnv.BLACKGLASS_CLEANUP = nil
 end
 
@@ -34,7 +36,9 @@ local hasGetHui = (type(gethui) == "function")
 
 local function wrapClosure(fn)
 	if hasNewCClosure then
-		local ok, wrapped = pcall(newcclosure, fn)
+		local ok, wrapped = pcall(function()
+			return newcclosure(fn)
+		end)
 		if ok and type(wrapped) == "function" then
 			return wrapped
 		end
@@ -244,7 +248,9 @@ end
 local function refreshToggle(key)
 	local fn = toggleUpdaters[key]
 	if fn then
-		pcall(fn)
+		pcall(function()
+			fn()
+		end)
 	end
 end
 
@@ -488,7 +494,9 @@ local function isSafeCallerContext()
 		return true
 	end
 	if type(checkcaller) == "function" then
-		local okCaller, isOwnCaller = pcall(checkcaller)
+		local okCaller, isOwnCaller = pcall(function()
+			return checkcaller()
+		end)
 		if okCaller and isOwnCaller then
 			return false
 		end
@@ -1302,7 +1310,9 @@ local function scanAndNeutralizeAdonisAsync(onComplete)
 	gcScanRunning = true
 	task.spawn(function()
 		local hits = 0
-		local ok, gcList = pcall(getgc, false)
+		local ok, gcList = pcall(function()
+			return getgc(false)
+		end)
 		if ok and type(gcList) == "table" then
 			local total = #gcList
 			for i = 1, total do
@@ -1311,7 +1321,9 @@ local function scanAndNeutralizeAdonisAsync(onComplete)
 				end
 				local fn = gcList[i]
 				if type(fn) == "function" and (type(islclosure) ~= "function" or islclosure(fn)) then
-					local infoOk, fnInfo = pcall(debug.getinfo, fn)
+					local infoOk, fnInfo = pcall(function()
+						return debug.getinfo(fn)
+					end)
 					if infoOk and type(fnInfo) == "table" and type(fnInfo.source) == "string" then
 						local srcLower = string.lower(fnInfo.source)
 						if string.find(srcLower, "adonis", 1, true) or string.find(srcLower, "anticheat", 1, true) then
@@ -1496,7 +1508,7 @@ local function ensureHooksInstalled()
 					if cleanMethod == "InvokeServer" then
 						return nil
 					end
-					return
+					return nil
 				end
 			end
 
@@ -1572,7 +1584,9 @@ end
 
 local function resolveGuiParent()
 	if hasGetHui then
-		local okHui, hui = pcall(gethui)
+		local okHui, hui = pcall(function()
+			return gethui()
+		end)
 		if okHui and typeof(hui) == "Instance" then
 			return hui, "gethui"
 		end
@@ -1736,7 +1750,7 @@ dockPill = make("TextButton", {
 	Position = UDim2.new(0.5, 0, 0, 14),
 	Size = UDim2.fromOffset(204, 36),
 	BackgroundColor3 = Color3.fromRGB(14, 14, 16),
-	Text = "◈  BLACKGLASS  v3.6",
+	Text = "◈  BLACKGLASS  v3.7",
 	TextColor3 = accent().Text,
 	TextSize = 11,
 	Font = Enum.Font.GothamBold,
@@ -2880,6 +2894,7 @@ renderPage = function(name)
 					hum.WalkSpeed = DEFAULT_WALK_SPEED
 				end)
 			end
+			return true
 		end)
 		addToggle("Infinite / 500 Speed Lock", "infiniteSpeed", function(on)
 			local hum = humanoid()
@@ -2896,6 +2911,7 @@ renderPage = function(name)
 					hum.WalkSpeed = DEFAULT_WALK_SPEED
 				end)
 			end
+			return true
 		end)
 		addSlider("WalkSpeed", "WalkSpeed", 16, MAX_SPEED_CAP, 0)
 		addToggle("Shift Boost (Hold Shift)", "shiftBoost", function(on)
@@ -2908,6 +2924,7 @@ renderPage = function(name)
 					end)
 				end
 			end
+			return true
 		end)
 		addSlider("Shift Boost Speed", "ShiftBoostSpeed", 20, MAX_SPEED_CAP, 0)
 		addToggle("Jump override", "customJumpPower", function(on)
@@ -2917,6 +2934,7 @@ renderPage = function(name)
 			end
 			state.customJumpPower = on
 			applyJumpPower(hum)
+			return true
 		end)
 		addSlider("Jump Power", "JumpPower", 25, 200, 0)
 		addToggle("Infinite Jump", "infiniteJump")
@@ -3009,6 +3027,7 @@ renderPage = function(name)
 		addToggle("Team Check", "teamCheck", function(on)
 			state.teamCheck = on
 			updateESP()
+			return true
 		end)
 		addToggle("Include TestNPCs", "includeTestNPCs")
 		addToggle("Camera Aimbot (RMB)", "cameraAimbot")
@@ -3017,6 +3036,7 @@ renderPage = function(name)
 			if on and not ensureHooksInstalled() then
 				return false
 			end
+			return true
 		end)
 		addToggle("Silent Wall Check", "silentWallCheck")
 		addToggle("Silent Stealth Guard", "silentStealthGuard")
@@ -3030,6 +3050,7 @@ renderPage = function(name)
 			if on and not ensureHooksInstalled() then
 				return false
 			end
+			return true
 		end)
 		addSlider("Magic Bullet Offset", "MagicBulletOffset", 0.25, 12, 2)
 		addSlider("Prediction Lead (s)", "SilentPrediction", 0, 0.5, 2)
@@ -3038,10 +3059,12 @@ renderPage = function(name)
 		addToggle("Show FOV Circle", "showFOVCircle", function(on)
 			state.showFOVCircle = on
 			syncFovVisual()
+			return true
 		end)
 		addToggle("Drag FOV Circle", "dragFOVCircle", function(on)
 			state.dragFOVCircle = on
 			syncFovVisual()
+			return true
 		end)
 		addActionButton("Reset FOV Position", "Center", function()
 			fovCustomPos = nil
@@ -3052,12 +3075,14 @@ renderPage = function(name)
 			if not on then
 				hideCurveNodes()
 			end
+			return true
 		end)
 		addSlider("Curve Strength", "CurveStrength", 0, 1, 2)
 		addToggle("Rapid Fire (LMB)", "rapidFire", function(on)
 			if on then
 				lastRapidFireTick = 0
 			end
+			return true
 		end)
 		addSlider("Rapid Fire Delay", "RapidFireDelay", 0, 0.25, 3)
 		addToggle("forcegtool", "forcegtool")
@@ -3067,10 +3092,12 @@ renderPage = function(name)
 		addToggle("Player ESP", "playerESP", function(on)
 			state.playerESP = on
 			updateESP()
+			return true
 		end)
 		addToggle("TestNPC ESP", "npcESP", function(on)
 			state.npcESP = on
 			updateESP()
+			return true
 		end)
 		addActionButton("Refresh ESP Preview", "Refresh", function()
 			syncEspPreviewModel()
@@ -3095,6 +3122,7 @@ renderPage = function(name)
 					end)
 				end
 			end
+			return true
 		end)
 		addToggle("Custom FOV", "customFOV", function(on)
 			local camera = workspace.CurrentCamera
@@ -3104,6 +3132,7 @@ renderPage = function(name)
 			pcall(function()
 				camera.FieldOfView = on and config.FieldOfView or oldFOV
 			end)
+			return true
 		end)
 		addSlider("Field of View", "FieldOfView", 40, 120, 0)
 	elseif name == "Bypass" then
@@ -3112,16 +3141,19 @@ renderPage = function(name)
 			if on and not ensureHooksInstalled() then
 				return false
 			end
+			return true
 		end)
 		addToggle("Property Spoof", "acPropertySpoof", function(on)
 			if on and not ensureHooksInstalled() then
 				return false
 			end
+			return true
 		end)
 		addToggle("Filter AC Remotes", "acFilterRemotes", function(on)
 			if on and not ensureHooksInstalled() then
 				return false
 			end
+			return true
 		end)
 
 		heading("GC Scan")
