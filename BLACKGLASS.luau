@@ -1,4 +1,4 @@
--- BLACKGLASS v3.3 | Renewed GUI + Player Selector + Direct Teleport Orbit + Walk Fling + Extra Features
+-- BLACKGLASS v3.6 | Unslop Tabbed UI + ESP Preview + Upgraded Silent Aim + Full Existing Features
 
 local getGlobalEnv = (type(getgenv) == "function") and getgenv or function()
 	return _G
@@ -69,28 +69,28 @@ end
 
 local ACCENT_PRESETS = {
 	Cobalt = {
-		Primary = Color3.fromRGB(59, 130, 246),
-		Secondary = Color3.fromRGB(99, 102, 241),
-		Soft = Color3.fromRGB(23, 42, 84),
-		Text = Color3.fromRGB(147, 197, 253),
+		Primary = Color3.fromRGB(244, 154, 214),
+		Secondary = Color3.fromRGB(168, 130, 250),
+		Soft = Color3.fromRGB(48, 26, 44),
+		Text = Color3.fromRGB(248, 187, 228),
 	},
 	Crimson = {
-		Primary = Color3.fromRGB(225, 29, 72),
-		Secondary = Color3.fromRGB(249, 115, 22),
-		Soft = Color3.fromRGB(88, 20, 44),
+		Primary = Color3.fromRGB(244, 63, 94),
+		Secondary = Color3.fromRGB(251, 113, 133),
+		Soft = Color3.fromRGB(66, 18, 32),
 		Text = Color3.fromRGB(253, 164, 175),
 	},
 	Emerald = {
-		Primary = Color3.fromRGB(16, 185, 129),
-		Secondary = Color3.fromRGB(6, 182, 212),
-		Soft = Color3.fromRGB(14, 62, 48),
+		Primary = Color3.fromRGB(52, 211, 153),
+		Secondary = Color3.fromRGB(45, 212, 191),
+		Soft = Color3.fromRGB(16, 52, 42),
 		Text = Color3.fromRGB(110, 231, 183),
 	},
 	Amethyst = {
-		Primary = Color3.fromRGB(139, 92, 246),
+		Primary = Color3.fromRGB(167, 139, 250),
 		Secondary = Color3.fromRGB(236, 72, 153),
-		Soft = Color3.fromRGB(49, 28, 92),
-		Text = Color3.fromRGB(196, 181, 253),
+		Soft = Color3.fromRGB(42, 26, 72),
+		Text = Color3.fromRGB(216, 180, 254),
 	},
 }
 
@@ -99,6 +99,7 @@ local DEFAULT_WALK_SPEED = 16
 local DEFAULT_JUMP_POWER = 50
 local DEFAULT_JUMP_HEIGHT = 7.2
 local CURVE_SEGMENTS = 24
+local SILENT_HIT_PARTS = { "Head", "HumanoidRootPart", "UpperTorso", "Torso" }
 
 local config = {
 	WalkSpeed = 64,
@@ -117,6 +118,8 @@ local config = {
 	AimbotFOV = 150,
 	AimbotSmoothness = 0.25,
 	SilentPrediction = 0.08,
+	SilentHitPart = "Head",
+	MagicBulletOffset = 2.0,
 	CurveStrength = 0.4,
 	RapidFireDelay = 0.0,
 	PreferredToolName = "",
@@ -149,6 +152,9 @@ local state = {
 	includeTestNPCs = false,
 	cameraAimbot = false,
 	silentAim = false,
+	silentWallCheck = true,
+	silentStealthGuard = true,
+	magicBullet = false,
 	rapidFire = false,
 	forcegtool = true,
 	spectating = false,
@@ -177,11 +183,15 @@ local cleanedUp = false
 local startupReady = false
 local selectedPlayerUserId = nil
 local gui, espFolder, curveFolder, dockPill, inspectorCard, inspectorText
+local espPreviewCard, espPreviewViewport, espPreviewWorldModel, espPreviewCam, espPreviewTitle, espPreviewStroke
 local curveNodes = {}
 local fovCircleFrame, fovStroke, fovCenterDot, fovDragHandle
 local fovCustomPos = nil
 local main, mainStroke, bodyRow, searchBox, titleLabel, subtitleLabel, statusLabel, activeChipLabel, speedChipLabel, bypassBadgeLabel, uiScale
+local topGlowLine, accentBadge, dockStroke, content
+local leftCol, rightCol
 local navButtons = {}
+local navDots = {}
 local activePage = "Movement"
 local searchQuery = ""
 local minimized = false
@@ -211,6 +221,7 @@ local syncFovVisual
 local updateCurveLink
 local setMenuVisible
 local refreshInspector
+local syncEspPreviewModel
 
 local activeHumanoid = nil
 local activeCamera = initialCamera
@@ -240,7 +251,7 @@ end
 local function countActiveFeatures()
 	local n = 0
 	for k, v in pairs(state) do
-		if v == true and not string.match(k, "^ac") and k ~= "teamCheck" and k ~= "includeTestNPCs" and k ~= "dragFOVCircle" then
+		if v == true and not string.match(k, "^ac") and k ~= "teamCheck" and k ~= "includeTestNPCs" and k ~= "dragFOVCircle" and k ~= "silentWallCheck" and k ~= "silentStealthGuard" then
 			n += 1
 		end
 	end
@@ -421,17 +432,68 @@ local function getAimPart(targetModel)
 	if targetModel:FindFirstChildOfClass("ForceField") then
 		return nil
 	end
-	local head = targetModel:FindFirstChild("Head")
-	if head and head:IsA("BasePart") then
-		return head
+
+	local preferred = config.SilentHitPart or "Head"
+	local chosen = targetModel:FindFirstChild(preferred)
+	if chosen and chosen:IsA("BasePart") then
+		return chosen
 	end
-	local root = targetModel:FindFirstChild("HumanoidRootPart")
-		or targetModel:FindFirstChild("UpperTorso")
-		or targetModel:FindFirstChild("Torso")
-	if root and root:IsA("BasePart") then
-		return root
+
+	for _, partName in ipairs(SILENT_HIT_PARTS) do
+		local fallback = targetModel:FindFirstChild(partName)
+		if fallback and fallback:IsA("BasePart") then
+			return fallback
+		end
 	end
+
 	return targetModel.PrimaryPart
+end
+
+local function hasLineOfSight(originPos, targetPart, ignoreModel)
+	if not state.silentWallCheck then
+		return true
+	end
+	if not originPos or not targetPart then
+		return false
+	end
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	local filter = {}
+	if character() then
+		table.insert(filter, character())
+	end
+	if ignoreModel then
+		table.insert(filter, ignoreModel)
+	end
+	params.FilterDescendantsInstances = filter
+	params.IgnoreWater = true
+
+	local delta = targetPart.Position - originPos
+	if delta.Magnitude <= 0.01 then
+		return true
+	end
+
+	local ok, result = pcall(function()
+		return workspace:Raycast(originPos, delta.Unit * delta.Magnitude, params)
+	end)
+	if not ok or not result then
+		return true
+	end
+	return result.Instance:IsDescendantOf(targetPart.Parent)
+end
+
+local function isSafeCallerContext()
+	if not state.silentStealthGuard then
+		return true
+	end
+	if type(checkcaller) == "function" then
+		local okCaller, isOwnCaller = pcall(checkcaller)
+		if okCaller and isOwnCaller then
+			return false
+		end
+	end
+	return true
 end
 
 local function getPredictedPosition(part)
@@ -538,7 +600,10 @@ local function evaluateModelTarget(model, myRoot, camera, useFovFilter, fovCente
 			if onScreen and screenPos.Z > 0 then
 				local pxDist = (Vector2.new(screenPos.X, screenPos.Y) - fovCenter).Magnitude
 				if pxDist <= maxPx then
-					local score = pxDist + (worldDist * 0.03)
+					if not hasLineOfSight(camera.CFrame.Position, aimPart, model) then
+						return bestPart, bestScore
+					end
+					local score = pxDist + (worldDist * 0.025)
 					if score < bestScore then
 						return aimPart, score
 					end
@@ -602,7 +667,6 @@ local function getOrbitTargetPart()
 	return findNearestTarget(false)
 end
 
--- Direct teleport orbit: snaps CFrame around target without flying/velocity toward target
 local function stepDirectTeleportOrbit(dt, now)
 	if not state.orbitPlayer or cleanedUp or not startupReady then
 		return
@@ -1324,20 +1388,35 @@ local function ensureHooksInstalled()
 	local oldIndex
 	local oldNamecall
 
-	local function getSilentTargetPos()
-		if cleanedUp or not state.silentAim then
+	local function getCombatTargetPos()
+		if cleanedUp or (not state.silentAim and not state.magicBullet) then
 			return nil
 		end
 		if UserInputService:GetFocusedTextBox() then
+			return nil
+		end
+		if not isSafeCallerContext() then
 			return nil
 		end
 		local part = findNearestTarget(true)
 		return part and getPredictedPosition(part) or nil
 	end
 
+	local function computeMagicOrigin(targetPos, fallbackOrigin)
+		local offsetDist = math.clamp(tonumber(config.MagicBulletOffset) or 2.0, 0.25, 12)
+		local baseOrigin = fallbackOrigin
+		if not baseOrigin or baseOrigin.Magnitude == 0 then
+			local cam = workspace.CurrentCamera
+			baseOrigin = cam and cam.CFrame.Position or (targetPos - Vector3.new(0, 0, -1))
+		end
+		local toTarget = targetPos - baseOrigin
+		local dir = (toTarget.Magnitude > 1e-4) and toTarget.Unit or Vector3.new(0, -1, 0)
+		return targetPos - (dir * offsetDist), dir
+	end
+
 	local okIdx = pcall(function()
 		oldIndex = hookmetamethod(game, "__index", wrapClosure(function(self, key)
-			if cleanedUp or (not state.acPropertySpoof and not state.silentAim) or checkcaller() then
+			if cleanedUp or (not state.acPropertySpoof and not state.silentAim and not state.magicBullet) or checkcaller() then
 				return oldIndex(self, key)
 			end
 
@@ -1368,17 +1447,21 @@ local function ensureHooksInstalled()
 				end
 			end
 
-			if state.silentAim and activeMouse and self == activeMouse then
+			if (state.silentAim or state.magicBullet) and activeMouse and self == activeMouse then
 				if key == "Hit" or key == "hit" then
-					local targetPos = getSilentTargetPos()
+					local targetPos = getCombatTargetPos()
 					if targetPos then
 						return CFrame.new(targetPos)
 					end
 				elseif key == "UnitRay" or key == "unitRay" then
-					local targetPos = getSilentTargetPos()
+					local targetPos = getCombatTargetPos()
 					if targetPos then
 						local realRay = oldIndex(self, key)
 						if typeof(realRay) == "Ray" and realRay.Origin.Magnitude > 0 then
+							if state.magicBullet then
+								local magicOrig, magicDir = computeMagicOrigin(targetPos, realRay.Origin)
+								return Ray.new(magicOrig, magicDir)
+							end
 							local dir = (targetPos - realRay.Origin)
 							if dir.Magnitude > 1e-4 then
 								return Ray.new(realRay.Origin, dir.Unit)
@@ -1394,7 +1477,7 @@ local function ensureHooksInstalled()
 
 	local okNc = pcall(function()
 		oldNamecall = hookmetamethod(game, "__namecall", wrapClosure(function(self, ...)
-			if cleanedUp or (not state.acBlockKick and not state.acFilterRemotes and not state.silentAim) or checkcaller() then
+			if cleanedUp or (not state.acBlockKick and not state.acFilterRemotes and not state.silentAim and not state.magicBullet) or checkcaller() then
 				return oldNamecall(self, ...)
 			end
 
@@ -1417,14 +1500,20 @@ local function ensureHooksInstalled()
 				end
 			end
 
-			if state.silentAim and self == workspace then
+			if (state.silentAim or state.magicBullet) and self == workspace then
 				if cleanMethod == "Raycast" then
-					local targetPos = getSilentTargetPos()
+					local targetPos = getCombatTargetPos()
 					if targetPos then
 						local args = { ... }
 						if typeof(args[1]) == "Vector3" and typeof(args[2]) == "Vector3" then
 							local origin = args[1]
 							local len = math.max(args[2].Magnitude, 1)
+							if state.magicBullet then
+								local magicOrig, magicDir = computeMagicOrigin(targetPos, origin)
+								args[1] = magicOrig
+								args[2] = magicDir * math.max(len, (tonumber(config.MagicBulletOffset) or 2.0) + 4)
+								return oldNamecall(self, table.unpack(args))
+							end
 							local dir = (targetPos - origin)
 							if dir.Magnitude > 1e-4 then
 								args[2] = dir.Unit * len
@@ -1433,12 +1522,17 @@ local function ensureHooksInstalled()
 						end
 					end
 				elseif cleanMethod == "FindPartOnRay" or cleanMethod == "FindPartOnRayWithIgnoreList" or cleanMethod == "FindPartOnRayWithWhitelist" then
-					local targetPos = getSilentTargetPos()
+					local targetPos = getCombatTargetPos()
 					if targetPos then
 						local args = { ... }
 						if typeof(args[1]) == "Ray" then
 							local ray = args[1]
 							local len = math.max(ray.Direction.Magnitude, 1)
+							if state.magicBullet then
+								local magicOrig, magicDir = computeMagicOrigin(targetPos, ray.Origin)
+								args[1] = Ray.new(magicOrig, magicDir * math.max(len, (tonumber(config.MagicBulletOffset) or 2.0) + 4))
+								return oldNamecall(self, table.unpack(args))
+							end
 							local dir = (targetPos - ray.Origin)
 							if dir.Magnitude > 1e-4 then
 								args[1] = Ray.new(ray.Origin, dir.Unit * len)
@@ -1580,7 +1674,7 @@ fovDragHandle = make("TextButton", {
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.new(0.5, 0, 1, 18),
 	Size = UDim2.fromOffset(112, 24),
-	BackgroundColor3 = Color3.fromRGB(15, 20, 31),
+	BackgroundColor3 = Color3.fromRGB(13, 17, 26),
 	Text = "✥ DRAG FOV",
 	TextColor3 = accent().Text,
 	TextSize = 10,
@@ -1640,9 +1734,9 @@ dockPill = make("TextButton", {
 	Name = randomTag(),
 	AnchorPoint = Vector2.new(0.5, 0),
 	Position = UDim2.new(0.5, 0, 0, 14),
-	Size = UDim2.fromOffset(192, 36),
-	BackgroundColor3 = Color3.fromRGB(11, 14, 22),
-	Text = "◆  BLACKGLASS  v3.3",
+	Size = UDim2.fromOffset(204, 36),
+	BackgroundColor3 = Color3.fromRGB(14, 14, 16),
+	Text = "◈  BLACKGLASS  v3.6",
 	TextColor3 = accent().Text,
 	TextSize = 11,
 	Font = Enum.Font.GothamBold,
@@ -1652,7 +1746,7 @@ dockPill = make("TextButton", {
 	Visible = false,
 }, gui)
 make("UICorner", { CornerRadius = UDim.new(1, 0) }, dockPill)
-make("UIStroke", { Color = accent().Primary, Thickness = 1.4, Transparency = 0.15 }, dockPill)
+dockStroke = make("UIStroke", { Color = accent().Primary, Thickness = 1.4, Transparency = 0.15 }, dockPill)
 
 setMenuVisible = function(vis)
 	if not main then
@@ -1662,6 +1756,9 @@ setMenuVisible = function(vis)
 	if dockPill then
 		dockPill.Visible = not vis
 	end
+	if espPreviewCard then
+		espPreviewCard.Visible = vis and (activePage == "Visuals" or state.playerESP or state.npcESP)
+	end
 end
 
 dockPill.MouseButton1Click:Connect(function()
@@ -1670,198 +1767,257 @@ end)
 
 main = make("Frame", {
 	Name = randomTag(),
-	Size = UDim2.fromOffset(860, 580),
-	Position = UDim2.new(0.5, -430, 0.5, -290),
-	BackgroundColor3 = Color3.fromRGB(8, 10, 16),
+	Size = UDim2.fromOffset(720, 560),
+	Position = UDim2.new(0.5, -360, 0.5, -280),
+	BackgroundColor3 = Color3.fromRGB(13, 13, 15),
 	ZIndex = 10,
 	BorderSizePixel = 0,
+	ClipsDescendants = true,
 }, gui)
-make("UICorner", { CornerRadius = UDim.new(0, 14) }, main)
-mainStroke = make("UIStroke", { Color = accent().Primary, Thickness = 1.5, Transparency = 0.18 }, main)
-attachGradient(main, Color3.fromRGB(14, 18, 29), Color3.fromRGB(6, 8, 13), 135)
+make("UICorner", { CornerRadius = UDim.new(0, 8) }, main)
+mainStroke = make("UIStroke", { Color = Color3.fromRGB(36, 36, 42), Thickness = 1.2, Transparency = 0 }, main)
 uiScale = make("UIScale", { Scale = config.MenuScale }, main)
+
+topGlowLine = make("Frame", {
+	Name = randomTag(),
+	Size = UDim2.new(1, 0, 0, 1),
+	Position = UDim2.fromOffset(0, 0),
+	BackgroundColor3 = Color3.new(1, 1, 1),
+	ZIndex = 16,
+	BorderSizePixel = 0,
+}, main)
+local topGlowGrad = attachGradient(topGlowLine, accent().Primary, accent().Secondary, 0)
 
 local titleBar = make("Frame", {
 	Name = randomTag(),
-	Size = UDim2.new(1, 0, 0, 56),
-	BackgroundColor3 = Color3.fromRGB(12, 16, 25),
+	Size = UDim2.new(1, 0, 0, 32),
+	BackgroundColor3 = Color3.fromRGB(16, 16, 19),
 	ZIndex = 12,
 	BorderSizePixel = 0,
 }, main)
-make("UICorner", { CornerRadius = UDim.new(0, 14) }, titleBar)
-attachGradient(titleBar, Color3.fromRGB(20, 26, 41), Color3.fromRGB(10, 13, 21), 90)
 
 make("Frame", {
 	Size = UDim2.new(1, 0, 0, 1),
 	Position = UDim2.new(0, 0, 1, -1),
-	BackgroundColor3 = Color3.fromRGB(28, 37, 54),
+	BackgroundColor3 = Color3.fromRGB(32, 32, 38),
 	BorderSizePixel = 0,
 }, titleBar)
 
-local accentBadge = make("Frame", {
-	Size = UDim2.fromOffset(6, 30),
-	Position = UDim2.fromOffset(14, 13),
-	BackgroundColor3 = accent().Primary,
+local brandBox = make("Frame", {
+	Size = UDim2.fromOffset(18, 18),
+	Position = UDim2.fromOffset(10, 7),
+	BackgroundColor3 = accent().Soft,
 	BorderSizePixel = 0,
 }, titleBar)
-make("UICorner", { CornerRadius = UDim.new(1, 0) }, accentBadge)
+make("UICorner", { CornerRadius = UDim.new(0, 4) }, brandBox)
+local brandBoxStroke = make("UIStroke", { Color = accent().Primary, Thickness = 1, Transparency = 0.25 }, brandBox)
+
+accentBadge = make("TextLabel", {
+	BackgroundTransparency = 1,
+	Size = UDim2.fromScale(1, 1),
+	Font = Enum.Font.GothamBlack,
+	Text = "BG",
+	TextColor3 = accent().Text,
+	TextSize = 9,
+}, brandBox)
 
 titleLabel = make("TextLabel", {
 	BackgroundTransparency = 1,
-	Position = UDim2.fromOffset(28, 8),
-	Size = UDim2.new(0, 195, 0, 20),
+	Position = UDim2.fromOffset(34, 0),
+	Size = UDim2.new(0, 130, 1, 0),
 	Font = Enum.Font.GothamBold,
-	Text = "BLACKGLASS  //  V3.3",
-	TextColor3 = Color3.fromRGB(248, 250, 252),
-	TextSize = 13,
+	Text = "BLACKGLASS",
+	TextColor3 = Color3.fromRGB(238, 240, 245),
+	TextSize = 12,
 	TextXAlignment = Enum.TextXAlignment.Left,
 }, titleBar)
 
 subtitleLabel = make("TextLabel", {
 	BackgroundTransparency = 1,
-	Position = UDim2.fromOffset(28, 28),
-	Size = UDim2.new(0, 195, 0, 16),
+	Position = UDim2.fromOffset(122, 0),
+	Size = UDim2.new(0, 160, 1, 0),
 	Font = Enum.Font.Code,
-	Text = "MOVEMENT  •  TP ORBIT & FLING",
-	TextColor3 = Color3.fromRGB(100, 116, 139),
-	TextSize = 9,
+	Text = "•  MOVEMENT",
+	TextColor3 = Color3.fromRGB(120, 125, 138),
+	TextSize = 10,
 	TextXAlignment = Enum.TextXAlignment.Left,
 }, titleBar)
 
 local function makeChip(xOffset, width, text, textColor)
 	local chip = make("TextLabel", {
-		BackgroundColor3 = Color3.fromRGB(9, 12, 19),
-		Position = UDim2.new(0, xOffset, 0.5, -12),
-		Size = UDim2.fromOffset(width, 24),
+		BackgroundColor3 = Color3.fromRGB(11, 11, 13),
+		Position = UDim2.new(0, xOffset, 0.5, -10),
+		Size = UDim2.fromOffset(width, 20),
 		Font = Enum.Font.Code,
 		Text = text,
-		TextColor3 = textColor or Color3.fromRGB(148, 163, 184),
-		TextSize = 10,
+		TextColor3 = textColor or Color3.fromRGB(156, 163, 175),
+		TextSize = 9,
 		BorderSizePixel = 0,
 	}, titleBar)
-	make("UICorner", { CornerRadius = UDim.new(0, 7) }, chip)
-	make("UIStroke", { Color = Color3.fromRGB(28, 37, 54), Thickness = 1 }, chip)
+	make("UICorner", { CornerRadius = UDim.new(0, 4) }, chip)
+	make("UIStroke", { Color = Color3.fromRGB(32, 32, 38), Thickness = 1 }, chip)
 	return chip
 end
 
-activeChipLabel = makeChip(226, 72, "ACT: 0", accent().Text)
-speedChipLabel = makeChip(304, 82, "SPD: 64", Color3.fromRGB(125, 211, 252))
+activeChipLabel = makeChip(256, 62, "ACT: 0", accent().Text)
+speedChipLabel = makeChip(323, 70, "SPD: 64", Color3.fromRGB(156, 163, 175))
 bypassBadgeLabel = makeChip(
-	392,
-	120,
-	hasHookMetamethod and "SHIELD: STANDBY" or "SHIELD: BASIC",
-	hasHookMetamethod and Color3.fromRGB(52, 211, 153) or Color3.fromRGB(251, 191, 36)
+	398,
+	106,
+	hasHookMetamethod and "SHIELD: READY" or "SHIELD: BASIC",
+	hasHookMetamethod and accent().Text or Color3.fromRGB(251, 191, 36)
 )
 
 statusLabel = make("TextLabel", {
 	BackgroundTransparency = 1,
-	Position = UDim2.new(1, -192, 0, 0),
-	Size = UDim2.fromOffset(76, 56),
+	Position = UDim2.new(1, -184, 0, 0),
+	Size = UDim2.fromOffset(68, 32),
 	Font = Enum.Font.Code,
 	Text = "FPS:60",
-	TextColor3 = Color3.fromRGB(148, 163, 184),
-	TextSize = 11,
+	TextColor3 = Color3.fromRGB(140, 145, 158),
+	TextSize = 10,
 	TextXAlignment = Enum.TextXAlignment.Right,
 }, titleBar)
 
-local minButton = make("TextButton", {
-	Size = UDim2.fromOffset(28, 28),
-	Position = UDim2.new(1, -110, 0.5, -14),
-	BackgroundColor3 = Color3.fromRGB(22, 30, 45),
-	Text = "-",
-	TextColor3 = Color3.fromRGB(226, 232, 240),
-	TextSize = 16,
-	Font = Enum.Font.GothamBold,
-	BorderSizePixel = 0,
-}, titleBar)
-make("UICorner", { CornerRadius = UDim.new(0, 7) }, minButton)
+local function styleTopBtn(btn, bg, hoverBg)
+	make("UICorner", { CornerRadius = UDim.new(0, 4) }, btn)
+	make("UIStroke", { Color = Color3.fromRGB(36, 36, 42), Thickness = 1 }, btn)
+	btn.MouseEnter:Connect(function()
+		tweenProp(btn, { BackgroundColor3 = hoverBg }, 0.12)
+	end)
+	btn.MouseLeave:Connect(function()
+		tweenProp(btn, { BackgroundColor3 = bg }, 0.12)
+	end)
+end
 
-local panicButton = make("TextButton", {
-	Size = UDim2.fromOffset(38, 28),
-	Position = UDim2.new(1, -76, 0.5, -14),
-	BackgroundColor3 = Color3.fromRGB(22, 30, 45),
-	Text = "OFF",
-	TextColor3 = Color3.fromRGB(251, 191, 36),
+local minButton = make("TextButton", {
+	Size = UDim2.fromOffset(22, 20),
+	Position = UDim2.new(1, -104, 0.5, -10),
+	BackgroundColor3 = Color3.fromRGB(20, 20, 24),
+	Text = "—",
+	TextColor3 = Color3.fromRGB(210, 215, 224),
 	TextSize = 10,
 	Font = Enum.Font.GothamBold,
+	AutoButtonColor = false,
 	BorderSizePixel = 0,
 }, titleBar)
-make("UICorner", { CornerRadius = UDim.new(0, 7) }, panicButton)
+styleTopBtn(minButton, Color3.fromRGB(20, 20, 24), Color3.fromRGB(32, 32, 38))
+
+local panicButton = make("TextButton", {
+	Size = UDim2.fromOffset(36, 20),
+	Position = UDim2.new(1, -78, 0.5, -10),
+	BackgroundColor3 = Color3.fromRGB(26, 20, 22),
+	Text = "OFF",
+	TextColor3 = accent().Text,
+	TextSize = 9,
+	Font = Enum.Font.GothamBold,
+	AutoButtonColor = false,
+	BorderSizePixel = 0,
+}, titleBar)
+styleTopBtn(panicButton, Color3.fromRGB(26, 20, 22), Color3.fromRGB(48, 26, 44))
 
 local closeButton = make("TextButton", {
-	Size = UDim2.fromOffset(28, 28),
-	Position = UDim2.new(1, -34, 0.5, -14),
-	BackgroundColor3 = Color3.fromRGB(190, 24, 93),
+	Size = UDim2.fromOffset(22, 20),
+	Position = UDim2.new(1, -30, 0.5, -10),
+	BackgroundColor3 = Color3.fromRGB(26, 20, 22),
 	Text = "×",
-	TextColor3 = Color3.new(1, 1, 1),
-	TextSize = 18,
+	TextColor3 = Color3.fromRGB(220, 224, 232),
+	TextSize = 13,
 	Font = Enum.Font.GothamBold,
+	AutoButtonColor = false,
 	BorderSizePixel = 0,
 }, titleBar)
-make("UICorner", { CornerRadius = UDim.new(0, 7) }, closeButton)
+styleTopBtn(closeButton, Color3.fromRGB(26, 20, 22), Color3.fromRGB(159, 18, 57))
+
+local tabStrip = make("Frame", {
+	Name = randomTag(),
+	Position = UDim2.fromOffset(0, 32),
+	Size = UDim2.new(1, 0, 0, 28),
+	BackgroundColor3 = Color3.fromRGB(14, 14, 17),
+	ZIndex = 12,
+	BorderSizePixel = 0,
+}, main)
+
+make("Frame", {
+	Size = UDim2.new(1, 0, 0, 1),
+	Position = UDim2.new(0, 0, 1, -1),
+	BackgroundColor3 = Color3.fromRGB(28, 28, 34),
+	BorderSizePixel = 0,
+}, tabStrip)
+
+local navContainer = make("Frame", {
+	Position = UDim2.fromOffset(8, 0),
+	Size = UDim2.new(1, -16, 1, 0),
+	BackgroundTransparency = 1,
+}, tabStrip)
+make("UIListLayout", {
+	FillDirection = Enum.FillDirection.Horizontal,
+	Padding = UDim.new(0, 10),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+	VerticalAlignment = Enum.VerticalAlignment.Center,
+}, navContainer)
+
+local sidebarFooter = make("TextLabel", {
+	BackgroundTransparency = 1,
+	Position = UDim2.new(1, -196, 0, 0),
+	Size = UDim2.fromOffset(188, 28),
+	Font = Enum.Font.Code,
+	Text = config.ToggleKey.Name .. " • " .. guiHostName,
+	TextColor3 = Color3.fromRGB(95, 100, 112),
+	TextSize = 9,
+	TextXAlignment = Enum.TextXAlignment.Right,
+}, tabStrip)
 
 bodyRow = make("Frame", {
 	Name = randomTag(),
-	Position = UDim2.fromOffset(12, 66),
-	Size = UDim2.new(1, -24, 1, -78),
+	Position = UDim2.fromOffset(8, 66),
+	Size = UDim2.new(1, -16, 1, -74),
 	BackgroundTransparency = 1,
 	BorderSizePixel = 0,
 }, main)
 
-local sidebar = make("Frame", {
-	Position = UDim2.fromOffset(0, 0),
-	Size = UDim2.new(0, 178, 1, 0),
-	BackgroundColor3 = Color3.fromRGB(11, 15, 23),
-	BorderSizePixel = 0,
-}, bodyRow)
-make("UICorner", { CornerRadius = UDim.new(0, 11) }, sidebar)
-make("UIStroke", { Color = Color3.fromRGB(25, 34, 50), Thickness = 1 }, sidebar)
-make("UIListLayout", {
-	Padding = UDim.new(0, 6),
-	SortOrder = Enum.SortOrder.LayoutOrder,
-}, sidebar)
-make("UIPadding", {
-	PaddingTop = UDim.new(0, 10),
-	PaddingLeft = UDim.new(0, 10),
-	PaddingRight = UDim.new(0, 10),
-	PaddingBottom = UDim.new(0, 10),
-}, sidebar)
-
 local rightPane = make("Frame", {
-	Position = UDim2.fromOffset(188, 0),
-	Size = UDim2.new(1, -384, 1, 0),
+	Position = UDim2.fromOffset(0, 0),
+	Size = UDim2.new(1, -174, 1, 0),
 	BackgroundTransparency = 1,
 }, bodyRow)
 
 inspectorCard = make("Frame", {
 	Name = randomTag(),
-	Position = UDim2.new(1, -186, 0, 0),
-	Size = UDim2.new(0, 186, 1, 0),
-	BackgroundColor3 = Color3.fromRGB(11, 15, 23),
+	Position = UDim2.new(1, -166, 0, 0),
+	Size = UDim2.new(0, 166, 1, 0),
+	BackgroundColor3 = Color3.fromRGB(15, 15, 18),
 	BorderSizePixel = 0,
 }, bodyRow)
-make("UICorner", { CornerRadius = UDim.new(0, 11) }, inspectorCard)
-make("UIStroke", { Color = Color3.fromRGB(25, 34, 50), Thickness = 1 }, inspectorCard)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, inspectorCard)
+make("UIStroke", { Color = Color3.fromRGB(30, 30, 36), Thickness = 1 }, inspectorCard)
 
-make("TextLabel", {
-	BackgroundTransparency = 1,
-	Position = UDim2.fromOffset(10, 10),
-	Size = UDim2.new(1, -20, 0, 20),
-	Font = Enum.Font.GothamBold,
-	Text = "LIVE TELEMETRY",
-	TextColor3 = accent().Text,
-	TextSize = 11,
-	TextXAlignment = Enum.TextXAlignment.Left,
+local inspectorHeader = make("Frame", {
+	Size = UDim2.new(1, 0, 0, 26),
+	BackgroundColor3 = Color3.fromRGB(18, 18, 22),
+	BorderSizePixel = 0,
 }, inspectorCard)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, inspectorHeader)
+
+local inspectorTitle = make("TextLabel", {
+	BackgroundTransparency = 1,
+	Position = UDim2.fromOffset(10, 0),
+	Size = UDim2.new(1, -20, 1, 0),
+	Font = Enum.Font.GothamBold,
+	Text = "TELEMETRY",
+	TextColor3 = accent().Text,
+	TextSize = 10,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, inspectorHeader)
 
 inspectorText = make("TextLabel", {
 	BackgroundTransparency = 1,
-	Position = UDim2.fromOffset(10, 34),
-	Size = UDim2.new(1, -20, 1, -44),
+	Position = UDim2.fromOffset(10, 32),
+	Size = UDim2.new(1, -20, 1, -38),
 	Font = Enum.Font.Code,
 	Text = "",
-	TextColor3 = Color3.fromRGB(148, 163, 184),
-	TextSize = 10,
+	TextColor3 = Color3.fromRGB(156, 163, 175),
+	TextSize = 9,
 	TextWrapped = true,
 	TextYAlignment = Enum.TextYAlignment.Top,
 	TextXAlignment = Enum.TextXAlignment.Left,
@@ -1876,7 +2032,7 @@ refreshInspector = function()
 	local prefName = (config.PreferredToolName ~= "" and config.PreferredToolName) or "Auto"
 	local activeList = {}
 	for k, v in pairs(state) do
-		if v == true and not string.match(k, "^ac") and k ~= "teamCheck" and k ~= "includeTestNPCs" and k ~= "dragFOVCircle" then
+		if v == true and not string.match(k, "^ac") and k ~= "teamCheck" and k ~= "includeTestNPCs" and k ~= "dragFOVCircle" and k ~= "silentWallCheck" and k ~= "silentStealthGuard" then
 			table.insert(activeList, k)
 		end
 	end
@@ -1884,7 +2040,7 @@ refreshInspector = function()
 	local modsSummary = (#activeList > 0) and table.concat(activeList, "\n• ") or "none"
 
 	inspectorText.Text = string.format(
-		"TARGET: %s\nTP ORB: %s\nFLING : %s (%d)\nRAPID : %s (%.3fs)\nGTOOL : %s\nHELD  : %s\nPREF  : %s\nSILENT: %s\n\nACTIVE:\n• %s",
+		"TARGET : %s\nTP ORB : %s\nFLING  : %s (%d)\nRAPID  : %s (%.3fs)\nGTOOL  : %s\nHELD   : %s\nPREF   : %s\nSILENT : %s (%s)\nWALL/G : %s/%s\nMAGIC  : %s (%.1fm)\n\nACTIVE:\n• %s",
 		getSelectedPlayerName(),
 		state.orbitPlayer and "TP ON" or "OFF",
 		state.walkFling and "WALK ON" or "OFF",
@@ -1895,62 +2051,192 @@ refreshInspector = function()
 		heldName,
 		prefName,
 		state.silentAim and "ON" or "OFF",
+		config.SilentHitPart or "Head",
+		state.silentWallCheck and "Y" or "N",
+		state.silentStealthGuard and "Y" or "N",
+		state.magicBullet and "ON" or "OFF",
+		tonumber(config.MagicBulletOffset) or 2.0,
 		modsSummary
 	)
 end
 
+espPreviewCard = make("Frame", {
+	Name = randomTag(),
+	Size = UDim2.fromOffset(188, 252),
+	Position = UDim2.new(0.5, 374, 0.5, -26),
+	BackgroundColor3 = Color3.fromRGB(14, 14, 17),
+	ZIndex = 20,
+	BorderSizePixel = 0,
+	Visible = false,
+}, gui)
+make("UICorner", { CornerRadius = UDim.new(0, 7) }, espPreviewCard)
+espPreviewStroke = make("UIStroke", { Color = Color3.fromRGB(36, 36, 42), Thickness = 1.2 }, espPreviewCard)
+
+local espPreviewBar = make("Frame", {
+	Size = UDim2.new(1, 0, 0, 26),
+	BackgroundColor3 = Color3.fromRGB(17, 17, 21),
+	ZIndex = 21,
+	BorderSizePixel = 0,
+}, espPreviewCard)
+make("UICorner", { CornerRadius = UDim.new(0, 7) }, espPreviewBar)
+
+espPreviewTitle = make("TextLabel", {
+	BackgroundTransparency = 1,
+	Position = UDim2.fromOffset(10, 0),
+	Size = UDim2.new(1, -20, 1, 0),
+	Font = Enum.Font.GothamBold,
+	Text = "BLACKGLASS — ESP Preview",
+	TextColor3 = accent().Text,
+	TextSize = 10,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	ZIndex = 22,
+}, espPreviewBar)
+
+espPreviewViewport = make("ViewportFrame", {
+	Name = randomTag(),
+	Position = UDim2.fromOffset(10, 32),
+	Size = UDim2.new(1, -20, 1, -42),
+	BackgroundColor3 = Color3.fromRGB(11, 11, 14),
+	BorderSizePixel = 0,
+	Ambient = Color3.fromRGB(220, 220, 230),
+	LightColor = Color3.fromRGB(255, 255, 255),
+	ZIndex = 21,
+}, espPreviewCard)
+make("UICorner", { CornerRadius = UDim.new(0, 5) }, espPreviewViewport)
+make("UIStroke", { Color = Color3.fromRGB(28, 28, 34), Thickness = 1 }, espPreviewViewport)
+
+espPreviewCam = Instance.new("Camera")
+espPreviewCam.FieldOfView = 35
+espPreviewCam.CFrame = CFrame.lookAt(Vector3.new(0, 1.4, 6.2), Vector3.new(0, 0.9, 0))
+espPreviewCam.Parent = espPreviewViewport
+espPreviewViewport.CurrentCamera = espPreviewCam
+
+espPreviewWorldModel = Instance.new("WorldModel")
+espPreviewWorldModel.Parent = espPreviewViewport
+
+syncEspPreviewModel = function()
+	if not espPreviewWorldModel or not espPreviewWorldModel.Parent then
+		return
+	end
+	for _, child in ipairs(espPreviewWorldModel:GetChildren()) do
+		child:Destroy()
+	end
+	local sourceChar = character()
+	if sourceChar then
+		pcall(function()
+			sourceChar.Archivable = true
+			local clone = sourceChar:Clone()
+			sourceChar.Archivable = false
+			if clone then
+				for _, desc in ipairs(clone:GetDescendants()) do
+					if desc:IsA("Script") or desc:IsA("LocalScript") or desc:IsA("ModuleScript") or desc:IsA("BillboardGui") or desc:IsA("Highlight") then
+						desc:Destroy()
+					elseif desc:IsA("BasePart") then
+						desc.Anchored = true
+						desc.CanCollide = false
+					end
+				end
+				local hrp = clone:FindFirstChild("HumanoidRootPart") or clone.PrimaryPart
+				if hrp and hrp:IsA("BasePart") then
+					clone:PivotTo(CFrame.new(0, 0, 0))
+				end
+				clone.Parent = espPreviewWorldModel
+			end
+		end)
+	end
+end
+
+do
+	local dragPreview = false
+	local prevStart, prevOrigin
+	espPreviewBar.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragPreview = true
+			prevStart = input.Position
+			prevOrigin = espPreviewCard.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragPreview = false
+				end
+			end)
+		end
+	end)
+	addConnection(UserInputService.InputChanged:Connect(function(input)
+		if dragPreview and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = input.Position - prevStart
+			espPreviewCard.Position = UDim2.new(
+				prevOrigin.X.Scale,
+				prevOrigin.X.Offset + delta.X,
+				prevOrigin.Y.Scale,
+				prevOrigin.Y.Offset + delta.Y
+			)
+		end
+	end))
+end
+
 local toolBar = make("Frame", {
-	Size = UDim2.new(1, 0, 0, 38),
-	BackgroundColor3 = Color3.fromRGB(11, 15, 23),
+	Size = UDim2.new(1, 0, 0, 32),
+	BackgroundColor3 = Color3.fromRGB(15, 15, 18),
 	BorderSizePixel = 0,
 }, rightPane)
-make("UICorner", { CornerRadius = UDim.new(0, 9) }, toolBar)
-make("UIStroke", { Color = Color3.fromRGB(25, 34, 50), Thickness = 1 }, toolBar)
+make("UICorner", { CornerRadius = UDim.new(0, 6) }, toolBar)
+make("UIStroke", { Color = Color3.fromRGB(30, 30, 36), Thickness = 1 }, toolBar)
 
 searchBox = make("TextBox", {
-	Position = UDim2.fromOffset(8, 6),
-	Size = UDim2.new(1, -244, 0, 26),
-	BackgroundColor3 = Color3.fromRGB(17, 23, 35),
-	PlaceholderText = "Filter modules, toggles, sliders...",
-	PlaceholderColor3 = Color3.fromRGB(100, 116, 139),
+	Position = UDim2.fromOffset(6, 5),
+	Size = UDim2.new(1, -214, 0, 22),
+	BackgroundColor3 = Color3.fromRGB(11, 11, 14),
+	PlaceholderText = "Filter...",
+	PlaceholderColor3 = Color3.fromRGB(115, 120, 134),
 	Text = "",
-	TextColor3 = Color3.fromRGB(241, 245, 249),
-	TextSize = 11,
+	TextColor3 = Color3.fromRGB(235, 238, 245),
+	TextSize = 10,
 	Font = Enum.Font.Gotham,
 	ClearTextOnFocus = false,
 	BorderSizePixel = 0,
 }, toolBar)
-make("UICorner", { CornerRadius = UDim.new(0, 6) }, searchBox)
+make("UICorner", { CornerRadius = UDim.new(0, 4) }, searchBox)
+make("UIStroke", { Color = Color3.fromRGB(28, 28, 34), Thickness = 1 }, searchBox)
+make("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 6) }, searchBox)
 
+local quickBtns = {}
 local function makeQuickBtn(offsetFromRight, width, label, onClick)
 	local b = make("TextButton", {
-		Size = UDim2.fromOffset(width, 26),
-		Position = UDim2.new(1, offsetFromRight, 0.5, -13),
+		Size = UDim2.fromOffset(width, 22),
+		Position = UDim2.new(1, offsetFromRight, 0.5, -11),
 		BackgroundColor3 = accent().Soft,
 		Text = label,
 		TextColor3 = accent().Text,
-		TextSize = 10,
+		TextSize = 9,
 		Font = Enum.Font.GothamBold,
+		AutoButtonColor = false,
 		BorderSizePixel = 0,
 	}, toolBar)
-	make("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
-	make("UIStroke", { Color = accent().Primary, Thickness = 1, Transparency = 0.45 }, b)
+	make("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
+	local st = make("UIStroke", { Color = accent().Primary, Thickness = 1, Transparency = 0.45 }, b)
+	b.MouseEnter:Connect(function()
+		tweenProp(b, { BackgroundColor3 = accent().Primary, TextColor3 = Color3.fromRGB(15, 15, 18) }, 0.12)
+	end)
+	b.MouseLeave:Connect(function()
+		tweenProp(b, { BackgroundColor3 = accent().Soft, TextColor3 = accent().Text }, 0.12)
+	end)
 	b.MouseButton1Click:Connect(onClick)
+	table.insert(quickBtns, { btn = b, stroke = st })
 	return b
 end
 
-makeQuickBtn(-226, 68, "FLING ON", function()
+makeQuickBtn(-202, 62, "FLING", function()
 	state.walkFling = true
 	refreshToggle("walkFling")
 	refreshInspector()
 end)
 
-makeQuickBtn(-150, 68, "TP ORB", function()
+makeQuickBtn(-135, 62, "TP ORB", function()
 	setOrbitPlayer(not state.orbitPlayer)
 	refreshInspector()
 end)
 
-makeQuickBtn(-74, 66, "500 SPD", function()
+makeQuickBtn(-68, 62, "500 SPD", function()
 	config.WalkSpeed = MAX_SPEED_CAP
 	state.walkSpeed = true
 	state.infiniteSpeed = true
@@ -1961,28 +2247,42 @@ makeQuickBtn(-74, 66, "500 SPD", function()
 	refreshInspector()
 end)
 
-local content = make("ScrollingFrame", {
-	Position = UDim2.fromOffset(0, 46),
-	Size = UDim2.new(1, 0, 1, -46),
-	BackgroundColor3 = Color3.fromRGB(11, 15, 23),
+content = make("ScrollingFrame", {
+	Position = UDim2.fromOffset(0, 38),
+	Size = UDim2.new(1, 0, 1, -38),
+	BackgroundTransparency = 1,
 	BorderSizePixel = 0,
-	ScrollBarThickness = 4,
+	ScrollBarThickness = 3,
 	ScrollBarImageColor3 = accent().Primary,
 	CanvasSize = UDim2.fromOffset(0, 0),
 	AutomaticCanvasSize = Enum.AutomaticSize.Y,
 }, rightPane)
-make("UICorner", { CornerRadius = UDim.new(0, 11) }, content)
-make("UIStroke", { Color = Color3.fromRGB(25, 34, 50), Thickness = 1 }, content)
+
+leftCol = make("Frame", {
+	Position = UDim2.fromOffset(0, 0),
+	Size = UDim2.new(0.5, -4, 0, 0),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundTransparency = 1,
+}, content)
 make("UIListLayout", {
 	Padding = UDim.new(0, 8),
 	SortOrder = Enum.SortOrder.LayoutOrder,
+}, leftCol)
+
+rightCol = make("Frame", {
+	Position = UDim2.new(0.5, 4, 0, 0),
+	Size = UDim2.new(0.5, -6, 0, 0),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundTransparency = 1,
 }, content)
-make("UIPadding", {
-	PaddingTop = UDim.new(0, 12),
-	PaddingLeft = UDim.new(0, 12),
-	PaddingRight = UDim.new(0, 12),
-	PaddingBottom = UDim.new(0, 12),
-}, content)
+make("UIListLayout", {
+	Padding = UDim.new(0, 8),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, rightCol)
+
+local currentGroupCard = nil
+local currentGroupList = nil
+local columnToggleFlip = false
 
 local function matchesSearch(label)
 	if searchQuery == "" then
@@ -1995,40 +2295,59 @@ local function refreshNavStyles()
 	local pal = accent()
 	for label, btn in pairs(navButtons) do
 		local selected = (label == activePage)
+		local dot = navDots[label]
 		tweenProp(btn, {
-			BackgroundColor3 = selected and pal.Primary or Color3.fromRGB(18, 24, 36),
-			TextColor3 = selected and Color3.new(1, 1, 1) or Color3.fromRGB(186, 198, 214),
+			TextColor3 = selected and pal.Primary or Color3.fromRGB(130, 136, 150),
 		}, 0.14)
+		if dot then
+			dot.Visible = selected
+			dot.BackgroundColor3 = pal.Primary
+		end
 	end
 	if subtitleLabel then
-		subtitleLabel.Text = string.upper(activePage) .. "  •  TP ORBIT & FLING"
+		subtitleLabel.Text = "•  " .. string.upper(activePage)
+	end
+	if espPreviewCard then
+		espPreviewCard.Visible = (main and main.Visible) and (activePage == "Visuals" or state.playerESP or state.npcESP)
 	end
 end
 
 local function applyTheme()
 	local pal = accent()
-	if mainStroke then
-		mainStroke.Color = pal.Primary
+	if topGlowGrad then
+		topGlowGrad.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, pal.Primary),
+			ColorSequenceKeypoint.new(1, pal.Secondary),
+		})
+	end
+	if brandBox then
+		brandBox.BackgroundColor3 = pal.Soft
+	end
+	if brandBoxStroke then
+		brandBoxStroke.Color = pal.Primary
+	end
+	if accentBadge then
+		accentBadge.TextColor3 = pal.Text
 	end
 	if dockPill then
 		dockPill.TextColor3 = pal.Text
-		local dockStroke = dockPill:FindFirstChildOfClass("UIStroke")
-		if dockStroke then
-			dockStroke.Color = pal.Primary
-		end
 	end
-	if inspectorCard then
-		for _, child in ipairs(inspectorCard:GetChildren()) do
-			if child:IsA("TextLabel") and child.Text == "LIVE TELEMETRY" then
-				child.TextColor3 = pal.Text
-			end
-		end
+	if dockStroke then
+		dockStroke.Color = pal.Primary
 	end
-	if accentBadge then
-		accentBadge.BackgroundColor3 = pal.Primary
+	if inspectorTitle then
+		inspectorTitle.TextColor3 = pal.Text
 	end
 	if activeChipLabel then
 		activeChipLabel.TextColor3 = pal.Text
+	end
+	if espPreviewTitle then
+		espPreviewTitle.TextColor3 = pal.Text
+	end
+	for _, item in ipairs(quickBtns) do
+		item.btn.BackgroundColor3 = pal.Soft
+		item.btn.TextColor3 = pal.Text
+		item.stroke.Color = pal.Primary
 	end
 	if content then
 		content.ScrollBarImageColor3 = pal.Primary
@@ -2062,7 +2381,15 @@ end
 
 local function clearContent()
 	table.clear(toggleUpdaters)
-	for _, child in ipairs(content:GetChildren()) do
+	currentGroupCard = nil
+	currentGroupList = nil
+	columnToggleFlip = false
+	for _, child in ipairs(leftCol:GetChildren()) do
+		if child:IsA("GuiObject") then
+			child:Destroy()
+		end
+	end
+	for _, child in ipairs(rightCol:GetChildren()) do
 		if child:IsA("GuiObject") then
 			child:Destroy()
 		end
@@ -2073,37 +2400,71 @@ local function heading(text)
 	if searchQuery ~= "" then
 		return
 	end
-	local wrap = make("Frame", {
-		BackgroundTransparency = 1,
-		Size = UDim2.new(1, -4, 0, 22),
-	}, content)
+	local targetCol = columnToggleFlip and rightCol or leftCol
+	columnToggleFlip = not columnToggleFlip
+
+	local card = make("Frame", {
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = Color3.fromRGB(15, 15, 18),
+		BorderSizePixel = 0,
+	}, targetCol)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, card)
+	make("UIStroke", { Color = Color3.fromRGB(30, 30, 36), Thickness = 1 }, card)
+
+	local header = make("Frame", {
+		Size = UDim2.new(1, 0, 0, 26),
+		BackgroundColor3 = Color3.fromRGB(18, 18, 22),
+		BorderSizePixel = 0,
+	}, card)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, header)
+
 	make("TextLabel", {
 		BackgroundTransparency = 1,
-		Size = UDim2.new(1, 0, 1, 0),
+		Position = UDim2.fromOffset(10, 0),
+		Size = UDim2.new(1, -20, 1, 0),
 		Font = Enum.Font.GothamBold,
 		Text = text,
-		TextColor3 = accent().Text,
+		TextColor3 = Color3.fromRGB(224, 228, 236),
 		TextSize = 11,
 		TextXAlignment = Enum.TextXAlignment.Left,
-	}, wrap)
+	}, header)
+
+	local itemsList = make("Frame", {
+		Position = UDim2.fromOffset(0, 28),
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+	}, card)
+	make("UIListLayout", {
+		Padding = UDim.new(0, 4),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, itemsList)
+	make("UIPadding", {
+		PaddingTop = UDim.new(0, 4),
+		PaddingLeft = UDim.new(0, 8),
+		PaddingRight = UDim.new(0, 8),
+		PaddingBottom = UDim.new(0, 8),
+	}, itemsList)
+
+	currentGroupCard = card
+	currentGroupList = itemsList
+end
+
+local function ensureGroupParent()
+	if not currentGroupList or not currentGroupList.Parent then
+		heading("MODULES")
+	end
+	return currentGroupList
 end
 
 local function rowFrame(height)
+	local parentList = ensureGroupParent()
 	local frame = make("Frame", {
-		Size = UDim2.new(1, -4, 0, height or 42),
-		BackgroundColor3 = Color3.fromRGB(17, 23, 34),
+		Size = UDim2.new(1, 0, 0, height or 28),
+		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
-	}, content)
-	make("UICorner", { CornerRadius = UDim.new(0, 8) }, frame)
-	local stroke = make("UIStroke", { Color = Color3.fromRGB(30, 40, 56), Thickness = 1 }, frame)
-	frame.MouseEnter:Connect(function()
-		tweenProp(frame, { BackgroundColor3 = Color3.fromRGB(23, 31, 46) }, 0.12)
-		tweenProp(stroke, { Color = accent().Primary, Transparency = 0.45 }, 0.12)
-	end)
-	frame.MouseLeave:Connect(function()
-		tweenProp(frame, { BackgroundColor3 = Color3.fromRGB(17, 23, 34) }, 0.12)
-		tweenProp(stroke, { Color = Color3.fromRGB(30, 40, 56), Transparency = 0 }, 0.12)
-	end)
+	}, parentList)
 	return frame
 end
 
@@ -2111,21 +2472,22 @@ local function info(text)
 	if searchQuery ~= "" then
 		return
 	end
+	local parentList = ensureGroupParent()
 	local card = make("Frame", {
-		Size = UDim2.new(1, -4, 0, 44),
-		BackgroundColor3 = Color3.fromRGB(13, 18, 28),
+		Size = UDim2.new(1, 0, 0, 34),
+		BackgroundColor3 = Color3.fromRGB(12, 12, 15),
 		BorderSizePixel = 0,
-	}, content)
-	make("UICorner", { CornerRadius = UDim.new(0, 8) }, card)
-	make("UIStroke", { Color = Color3.fromRGB(24, 33, 47), Thickness = 1 }, card)
+	}, parentList)
+	make("UICorner", { CornerRadius = UDim.new(0, 4) }, card)
+	make("UIStroke", { Color = Color3.fromRGB(26, 26, 32), Thickness = 1 }, card)
 	make("TextLabel", {
 		BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(10, 4),
-		Size = UDim2.new(1, -20, 1, -8),
+		Position = UDim2.fromOffset(8, 2),
+		Size = UDim2.new(1, -16, 1, -4),
 		Font = Enum.Font.Gotham,
 		Text = text,
-		TextColor3 = Color3.fromRGB(148, 163, 184),
-		TextSize = 11,
+		TextColor3 = Color3.fromRGB(125, 130, 145),
+		TextSize = 10,
 		TextWrapped = true,
 		TextXAlignment = Enum.TextXAlignment.Left,
 	}, card)
@@ -2135,52 +2497,64 @@ local function addToggle(label, key, callback)
 	if not matchesSearch(label) then
 		return
 	end
-	local frame = rowFrame(42)
-	make("TextLabel", {
-		BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(12, 0),
-		Size = UDim2.new(1, -76, 1, 0),
-		Font = Enum.Font.Gotham,
-		Text = label,
-		TextColor3 = Color3.fromRGB(226, 232, 240),
-		TextSize = 12,
-		TextXAlignment = Enum.TextXAlignment.Left,
-	}, frame)
+	local frame = rowFrame(26)
 
-	local track = make("TextButton", {
-		Size = UDim2.fromOffset(48, 24),
-		Position = UDim2.new(1, -60, 0.5, -12),
-		BackgroundColor3 = state[key] and accent().Primary or Color3.fromRGB(45, 56, 75),
+	local circle = make("TextButton", {
+		Size = UDim2.fromOffset(14, 14),
+		Position = UDim2.new(0, 0, 0.5, -7),
+		BackgroundColor3 = state[key] and accent().Primary or Color3.fromRGB(28, 28, 34),
 		Text = "",
 		AutoButtonColor = false,
 		BorderSizePixel = 0,
 	}, frame)
-	make("UICorner", { CornerRadius = UDim.new(1, 0) }, track)
+	make("UICorner", { CornerRadius = UDim.new(1, 0) }, circle)
+	local cStroke = make("UIStroke", {
+		Color = state[key] and accent().Primary or Color3.fromRGB(65, 65, 76),
+		Thickness = 1,
+	}, circle)
 
-	local knob = make("Frame", {
-		Size = UDim2.fromOffset(18, 18),
-		Position = state[key] and UDim2.fromOffset(27, 3) or UDim2.fromOffset(3, 3),
-		BackgroundColor3 = Color3.fromRGB(248, 250, 252),
+	local innerDot = make("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = state[key] and UDim2.fromOffset(6, 6) or UDim2.fromOffset(0, 0),
+		BackgroundColor3 = Color3.fromRGB(15, 15, 18),
 		BorderSizePixel = 0,
-	}, track)
-	make("UICorner", { CornerRadius = UDim.new(1, 0) }, knob)
+	}, circle)
+	make("UICorner", { CornerRadius = UDim.new(1, 0) }, innerDot)
+
+	local lblBtn = make("TextButton", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(22, 0),
+		Size = UDim2.new(1, -22, 1, 0),
+		Font = Enum.Font.Gotham,
+		Text = label,
+		TextColor3 = state[key] and Color3.fromRGB(238, 240, 246) or Color3.fromRGB(162, 168, 182),
+		TextSize = 11,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		AutoButtonColor = false,
+		BorderSizePixel = 0,
+	}, frame)
 
 	local function syncVisual()
-		if not track.Parent then
+		if not circle.Parent then
 			return
 		end
 		local active = state[key] and true or false
-		tweenProp(track, {
-			BackgroundColor3 = active and accent().Primary or Color3.fromRGB(45, 56, 75),
-		}, 0.14)
-		tweenProp(knob, {
-			Position = active and UDim2.fromOffset(27, 3) or UDim2.fromOffset(3, 3),
-		}, 0.14)
+		tweenProp(circle, {
+			BackgroundColor3 = active and accent().Primary or Color3.fromRGB(28, 28, 34),
+		}, 0.12)
+		tweenProp(cStroke, {
+			Color = active and accent().Primary or Color3.fromRGB(65, 65, 76),
+		}, 0.12)
+		tweenProp(innerDot, {
+			Size = active and UDim2.fromOffset(6, 6) or UDim2.fromOffset(0, 0),
+		}, 0.12)
+		lblBtn.TextColor3 = active and Color3.fromRGB(238, 240, 246) or Color3.fromRGB(162, 168, 182)
 	end
 
 	toggleUpdaters[key] = syncVisual
 
-	track.MouseButton1Click:Connect(function()
+	local function triggerToggle()
 		local nextValue = not state[key]
 		if callback and callback(nextValue) == false then
 			syncVisual()
@@ -2189,43 +2563,48 @@ local function addToggle(label, key, callback)
 		state[key] = nextValue
 		syncVisual()
 		refreshInspector()
-	end)
+	end
+
+	circle.MouseButton1Click:Connect(triggerToggle)
+	lblBtn.MouseButton1Click:Connect(triggerToggle)
 end
 
 local function addActionButton(label, buttonText, callback)
 	if not matchesSearch(label .. " " .. buttonText) then
 		return
 	end
-	local frame = rowFrame(42)
+	local frame = rowFrame(28)
 	make("TextLabel", {
 		BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(12, 0),
-		Size = UDim2.new(1, -116, 1, 0),
+		Position = UDim2.fromOffset(0, 0),
+		Size = UDim2.new(1, -86, 1, 0),
 		Font = Enum.Font.Gotham,
 		Text = label,
-		TextColor3 = Color3.fromRGB(226, 232, 240),
-		TextSize = 12,
+		TextColor3 = Color3.fromRGB(175, 180, 192),
+		TextSize = 11,
+		TextTruncate = Enum.TextTruncate.AtEnd,
 		TextXAlignment = Enum.TextXAlignment.Left,
 	}, frame)
 
 	local button = make("TextButton", {
-		Size = UDim2.fromOffset(92, 26),
-		Position = UDim2.new(1, -104, 0.5, -13),
-		BackgroundColor3 = accent().Soft,
+		Size = UDim2.fromOffset(80, 22),
+		Position = UDim2.new(1, -80, 0.5, -11),
+		BackgroundColor3 = Color3.fromRGB(22, 22, 27),
 		Text = buttonText,
 		TextColor3 = accent().Text,
-		TextSize = 11,
-		Font = Enum.Font.GothamBold,
+		TextSize = 10,
+		Font = Enum.Font.GothamMedium,
+		AutoButtonColor = false,
 		BorderSizePixel = 0,
 	}, frame)
-	make("UICorner", { CornerRadius = UDim.new(0, 6) }, button)
-	make("UIStroke", { Color = accent().Primary, Thickness = 1, Transparency = 0.4 }, button)
+	make("UICorner", { CornerRadius = UDim.new(0, 4) }, button)
+	make("UIStroke", { Color = Color3.fromRGB(44, 44, 52), Thickness = 1 }, button)
 
 	button.MouseEnter:Connect(function()
-		tweenProp(button, { BackgroundColor3 = accent().Primary, TextColor3 = Color3.new(1, 1, 1) }, 0.12)
+		tweenProp(button, { BackgroundColor3 = accent().Soft }, 0.12)
 	end)
 	button.MouseLeave:Connect(function()
-		tweenProp(button, { BackgroundColor3 = accent().Soft, TextColor3 = accent().Text }, 0.12)
+		tweenProp(button, { BackgroundColor3 = Color3.fromRGB(22, 22, 27) }, 0.12)
 	end)
 
 	button.MouseButton1Click:Connect(function()
@@ -2240,33 +2619,33 @@ local function addTextInputRow(label, key, placeholderText)
 	if not matchesSearch(label) then
 		return
 	end
-	local frame = rowFrame(42)
+	local frame = rowFrame(28)
 	make("TextLabel", {
 		BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(12, 0),
-		Size = UDim2.new(1, -160, 1, 0),
+		Position = UDim2.fromOffset(0, 0),
+		Size = UDim2.new(1, -116, 1, 0),
 		Font = Enum.Font.Gotham,
 		Text = label,
-		TextColor3 = Color3.fromRGB(226, 232, 240),
-		TextSize = 12,
+		TextColor3 = Color3.fromRGB(175, 180, 192),
+		TextSize = 11,
 		TextXAlignment = Enum.TextXAlignment.Left,
 	}, frame)
 
 	local box = make("TextBox", {
-		Size = UDim2.fromOffset(140, 26),
-		Position = UDim2.new(1, -152, 0.5, -13),
-		BackgroundColor3 = Color3.fromRGB(11, 14, 21),
+		Size = UDim2.fromOffset(110, 22),
+		Position = UDim2.new(1, -110, 0.5, -11),
+		BackgroundColor3 = Color3.fromRGB(11, 11, 14),
 		PlaceholderText = placeholderText or "",
-		PlaceholderColor3 = Color3.fromRGB(100, 116, 139),
+		PlaceholderColor3 = Color3.fromRGB(95, 100, 112),
 		Text = tostring(config[key] or ""),
 		TextColor3 = accent().Text,
-		TextSize = 11,
+		TextSize = 10,
 		Font = Enum.Font.Code,
 		ClearTextOnFocus = false,
 		BorderSizePixel = 0,
 	}, frame)
-	make("UICorner", { CornerRadius = UDim.new(0, 5) }, box)
-	make("UIStroke", { Color = Color3.fromRGB(32, 41, 58), Thickness = 1 }, box)
+	make("UICorner", { CornerRadius = UDim.new(0, 4) }, box)
+	make("UIStroke", { Color = Color3.fromRGB(36, 36, 44), Thickness = 1 }, box)
 
 	box.FocusLost:Connect(function()
 		config[key] = tostring(box.Text or "")
@@ -2301,62 +2680,74 @@ local function addSlider(label, key, minimum, maximum, decimals)
 		return
 	end
 	decimals = decimals or 0
-	local frame = rowFrame(56)
+	local frame = rowFrame(42)
 	local currentMax = math.max(maximum, config[key] or maximum)
 
 	make("TextLabel", {
 		BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(12, 5),
-		Size = UDim2.new(1, -105, 0, 20),
+		Position = UDim2.fromOffset(0, 0),
+		Size = UDim2.new(1, -66, 0, 16),
 		Font = Enum.Font.Gotham,
 		Text = label,
-		TextColor3 = Color3.fromRGB(226, 232, 240),
-		TextSize = 12,
+		TextColor3 = Color3.fromRGB(175, 180, 192),
+		TextSize = 11,
+		TextTruncate = Enum.TextTruncate.AtEnd,
 		TextXAlignment = Enum.TextXAlignment.Left,
 	}, frame)
 
 	local box = make("TextBox", {
-		Size = UDim2.fromOffset(74, 21),
-		Position = UDim2.new(1, -86, 0, 5),
-		BackgroundColor3 = Color3.fromRGB(11, 14, 21),
+		Size = UDim2.fromOffset(60, 16),
+		Position = UDim2.new(1, -60, 0, 0),
+		BackgroundColor3 = Color3.fromRGB(11, 11, 14),
 		Text = tostring(config[key]),
 		TextColor3 = accent().Text,
-		TextSize = 11,
+		TextSize = 9,
 		Font = Enum.Font.Code,
 		ClearTextOnFocus = false,
 		BorderSizePixel = 0,
 	}, frame)
-	make("UICorner", { CornerRadius = UDim.new(0, 4) }, box)
-	make("UIStroke", { Color = Color3.fromRGB(32, 41, 58), Thickness = 1 }, box)
+	make("UICorner", { CornerRadius = UDim.new(0, 3) }, box)
+	make("UIStroke", { Color = Color3.fromRGB(32, 32, 38), Thickness = 1 }, box)
 
 	local track = make("TextButton", {
-		Position = UDim2.fromOffset(12, 35),
-		Size = UDim2.new(1, -24, 0, 8),
-		BackgroundColor3 = Color3.fromRGB(11, 14, 21),
+		Position = UDim2.fromOffset(0, 20),
+		Size = UDim2.new(1, 0, 0, 18),
+		BackgroundColor3 = Color3.fromRGB(24, 24, 29),
 		Text = "",
 		AutoButtonColor = false,
 		BorderSizePixel = 0,
+		ClipsDescendants = true,
 	}, frame)
 	make("UICorner", { CornerRadius = UDim.new(1, 0) }, track)
+	make("UIStroke", { Color = Color3.fromRGB(36, 36, 44), Thickness = 1 }, track)
 
 	local initAlpha = math.clamp((config[key] - minimum) / math.max(currentMax - minimum, 1e-4), 0, 1)
 	local fill = make("Frame", {
 		Size = UDim2.fromScale(initAlpha, 1),
-		BackgroundColor3 = Color3.new(1, 1, 1),
+		BackgroundColor3 = accent().Primary,
 		BorderSizePixel = 0,
 	}, track)
 	make("UICorner", { CornerRadius = UDim.new(1, 0) }, fill)
-	attachGradient(fill, accent().Primary, accent().Secondary, 0)
 
 	local thumb = make("Frame", {
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.new(initAlpha, 0, 0.5, 0),
-		Size = UDim2.fromOffset(14, 14),
-		BackgroundColor3 = Color3.fromRGB(248, 250, 252),
+		Size = UDim2.fromOffset(12, 12),
+		BackgroundColor3 = Color3.fromRGB(245, 247, 250),
+		ZIndex = 3,
 		BorderSizePixel = 0,
 	}, track)
 	make("UICorner", { CornerRadius = UDim.new(1, 0) }, thumb)
-	make("UIStroke", { Color = accent().Primary, Thickness = 2 }, thumb)
+
+	local ratioLabel = make("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+		Font = Enum.Font.Code,
+		Text = string.format("%s/%s", tostring(config[key]), tostring(currentMax)),
+		TextColor3 = Color3.fromRGB(235, 238, 245),
+		TextSize = 10,
+		ZIndex = 4,
+	}, track)
 
 	local function setValue(rawVal, allowExpandMax)
 		if allowExpandMax and rawVal > currentMax then
@@ -2371,6 +2762,7 @@ local function addSlider(label, key, minimum, maximum, decimals)
 		end
 		config[key] = clamped
 		box.Text = tostring(clamped)
+		ratioLabel.Text = string.format("%s/%s", tostring(clamped), tostring(currentMax))
 		local alpha = math.clamp((clamped - minimum) / math.max(currentMax - minimum, 1e-4), 0, 1)
 		fill.Size = UDim2.fromScale(alpha, 1)
 		thumb.Position = UDim2.new(alpha, 0, 0.5, 0)
@@ -2423,7 +2815,7 @@ local function addSlider(label, key, minimum, maximum, decimals)
 end
 
 local function appendPlayerSelectorSection()
-	heading("SELECT PLAYER TARGET (TP ORBIT / TP / FLING)")
+	heading("Player Selector")
 	local others = {}
 	for _, plr in ipairs(Players:GetPlayers()) do
 		if plr ~= player then
@@ -2434,11 +2826,11 @@ local function appendPlayerSelectorSection()
 		return string.lower(a.Name) < string.lower(b.Name)
 	end)
 
-	addActionButton("Selected: " .. getSelectedPlayerName(), "Auto Nearest", function(btn)
+	addActionButton("Selected: " .. getSelectedPlayerName(), "Auto", function()
 		selectedPlayerUserId = nil
-		btn.Parent:FindFirstChildOfClass("TextLabel").Text = "Selected: " .. getSelectedPlayerName()
 		updateESP()
 		refreshInspector()
+		renderPage(activePage)
 	end)
 
 	if #others == 0 then
@@ -2474,7 +2866,7 @@ renderPage = function(name)
 	clearContent()
 
 	if name == "Movement" then
-		heading("SPEED & LOCOMOTION (MAX 500)")
+		heading("Locomotion")
 		addToggle("WalkSpeed override", "walkSpeed", function(on)
 			local hum = humanoid()
 			if not hum then
@@ -2505,7 +2897,7 @@ renderPage = function(name)
 				end)
 			end
 		end)
-		addSlider("WalkSpeed value (16–500)", "WalkSpeed", 16, MAX_SPEED_CAP, 0)
+		addSlider("WalkSpeed", "WalkSpeed", 16, MAX_SPEED_CAP, 0)
 		addToggle("Shift Boost (Hold Shift)", "shiftBoost", function(on)
 			if not on then
 				wasShiftBoosting = false
@@ -2517,8 +2909,8 @@ renderPage = function(name)
 				end
 			end
 		end)
-		addSlider("Shift Boost speed (20–500)", "ShiftBoostSpeed", 20, MAX_SPEED_CAP, 0)
-		addToggle("Jump override (Power/Height)", "customJumpPower", function(on)
+		addSlider("Shift Boost Speed", "ShiftBoostSpeed", 20, MAX_SPEED_CAP, 0)
+		addToggle("Jump override", "customJumpPower", function(on)
 			local hum = humanoid()
 			if not hum then
 				return false
@@ -2526,7 +2918,7 @@ renderPage = function(name)
 			state.customJumpPower = on
 			applyJumpPower(hum)
 		end)
-		addSlider("Jump value", "JumpPower", 25, 200, 0)
+		addSlider("Jump Power", "JumpPower", 25, 200, 0)
 		addToggle("Infinite Jump", "infiniteJump")
 		addToggle("Noclip", "noclip", function(on)
 			setNoclip(on)
@@ -2535,12 +2927,13 @@ renderPage = function(name)
 		addToggle("Character Fly", "characterFly", function(on)
 			return setCharacterFly(on)
 		end)
-		addSlider("Fly speed (10–500)", "FlySpeed", 10, MAX_SPEED_CAP, 0)
-		addToggle("Auto Respawn on Death", "autoRespawn")
-		heading("WALK FLING & TELEPORT ORBIT")
-		addToggle("Walk Fling (Touch / Move Fling)", "walkFling")
-		addSlider("Walk Fling power", "WalkFlingPower", 40, 600, 0)
-		addActionButton("Burst Fling Nearby Now", "Fling Now", function(btn)
+		addSlider("Fly Speed", "FlySpeed", 10, MAX_SPEED_CAP, 0)
+		addToggle("Auto Respawn", "autoRespawn")
+
+		heading("Walk Fling & TP Orbit")
+		addToggle("Walk Fling", "walkFling")
+		addSlider("Walk Fling Power", "WalkFlingPower", 40, 600, 0)
+		addActionButton("Burst Fling Nearby", "Fling Now", function(btn)
 			local myRoot = rootPart()
 			local flungAny = false
 			if myRoot then
@@ -2561,14 +2954,14 @@ renderPage = function(name)
 				end
 			end)
 		end)
-		addToggle("Teleport Orbit (Direct TP Around Target)", "orbitPlayer", function(on)
+		addToggle("Teleport Orbit", "orbitPlayer", function(on)
 			return setOrbitPlayer(on)
 		end)
-		addSlider("Orbit radius", "OrbitRadius", 2, 80, 1)
-		addSlider("Orbit speed", "OrbitSpeed", 0.5, 25, 1)
-		addSlider("Orbit height offset", "OrbitHeight", -15, 30, 1)
-		addSlider("TP step interval (sec)", "OrbitStepRate", 0.015, 0.35, 3)
-		addActionButton("Teleport to Target (" .. getSelectedPlayerName() .. ")", "TP Now", function(btn)
+		addSlider("Orbit Radius", "OrbitRadius", 2, 80, 1)
+		addSlider("Orbit Speed", "OrbitSpeed", 0.5, 25, 1)
+		addSlider("Orbit Height", "OrbitHeight", -15, 30, 1)
+		addSlider("TP Step Rate (s)", "OrbitStepRate", 0.015, 0.35, 3)
+		addActionButton("TP -> " .. getSelectedPlayerName(), "TP Now", function(btn)
 			local okTp = teleportToTargetOnce()
 			btn.Text = okTp and "TP'd!" or "No Target"
 			task.delay(0.8, function()
@@ -2578,31 +2971,30 @@ renderPage = function(name)
 			end)
 		end)
 		appendPlayerSelectorSection()
-		info("Teleport Orbit directly snaps/teleports your character around the selected or nearest target without flying toward them.")
 	elseif name == "Players" then
 		appendPlayerSelectorSection()
-		heading("QUICK ACTIONS ON SELECTED PLAYER")
-		addActionButton("Teleport to Selected Player", "TP Now", function()
+		heading("Target Actions")
+		addActionButton("Teleport to Target", "TP Now", function()
 			teleportToTargetOnce()
 		end)
-		addToggle("Teleport Orbit Selected Player", "orbitPlayer", function(on)
+		addToggle("Teleport Orbit Target", "orbitPlayer", function(on)
 			return setOrbitPlayer(on)
 		end)
-		addToggle("Spectate Selected Player", "spectating", function(on)
+		addToggle("Spectate Target", "spectating", function(on)
 			return setSpectateNearest(on)
 		end)
 	elseif name == "Vehicle" then
-		heading("VEHICLE CONTROLS")
-		addSlider("Speed multiplier", "VehicleMultiplier", 1, 10, 1)
-		addToggle("Vehicle speed", "vehicleSpeed", function(on)
+		heading("Vehicle")
+		addSlider("Speed Multiplier", "VehicleMultiplier", 1, 10, 1)
+		addToggle("Vehicle Speed", "vehicleSpeed", function(on)
 			return setVehicleSpeed(on)
 		end)
-		addSlider("Vehicle fly speed (20–500)", "VehicleFlySpeed", 20, MAX_SPEED_CAP, 0)
+		addSlider("Vehicle Fly Speed", "VehicleFlySpeed", 20, MAX_SPEED_CAP, 0)
 		addToggle("Vehicle Fly", "vehicleFly", function(on)
 			return setVehicleFly(on)
 		end)
-		addSlider("Car fling power", "CarFlingPower", 40, 450, 0)
-		addActionButton("Car Fling (Current Vehicle)", "Fling Car", function(btn)
+		addSlider("Car Fling Power", "CarFlingPower", 40, 450, 0)
+		addActionButton("Car Fling", "Fling Car", function(btn)
 			local okFling = flingCurrentVehicle()
 			btn.Text = okFling and "Flung!" or "No Seat"
 			task.delay(1, function()
@@ -2611,64 +3003,83 @@ renderPage = function(name)
 				end
 			end)
 		end)
-		info("Sit in a VehicleSeat first. Car Fling applies a single clamped impulse to prevent physics crashes.")
+		info("Sit in a VehicleSeat first. Car Fling applies a single clamped impulse.")
 	elseif name == "Combat" then
-		heading("TARGETING, CURVE LINK & FOV")
+		heading("Aimbot & Silent Aim")
 		addToggle("Team Check", "teamCheck", function(on)
 			state.teamCheck = on
 			updateESP()
 		end)
-		addToggle("Include TestNPC Targets", "includeTestNPCs")
-		addToggle("Curve Link (Cursor -> Target)", "curveLink", function(on)
-			if not on then
-				hideCurveNodes()
-			end
-		end)
-		addSlider("Curve bend strength", "CurveStrength", 0, 1, 2)
-		addToggle("Show FOV Circle", "showFOVCircle", function(on)
-			state.showFOVCircle = on
-			syncFovVisual()
-		end)
-		addToggle("Drag FOV Circle (Unlock Position)", "dragFOVCircle", function(on)
-			state.dragFOVCircle = on
-			syncFovVisual()
-		end)
-		addActionButton("Reset FOV Circle to Center", "Center", function()
-			fovCustomPos = nil
-			syncFovVisual()
-		end)
-		addSlider("Aimbot / Silent FOV", "AimbotFOV", 15, 180, 0)
-		heading("AIM & WEAPON")
-		addToggle("Camera Aimbot (Hold RMB)", "cameraAimbot")
-		addSlider("Aimbot smoothness", "AimbotSmoothness", 0.05, 1, 2)
+		addToggle("Include TestNPCs", "includeTestNPCs")
+		addToggle("Camera Aimbot (RMB)", "cameraAimbot")
+		addSlider("Aimbot Smoothness", "AimbotSmoothness", 0.05, 1, 2)
 		addToggle("Silent Aim", "silentAim", function(on)
 			if on and not ensureHooksInstalled() then
 				return false
 			end
 		end)
-		addSlider("Silent velocity lead (sec)", "SilentPrediction", 0, 0.5, 2)
-		addToggle("Rapid Fire (Hold LMB)", "rapidFire", function(on)
+		addToggle("Silent Wall Check", "silentWallCheck")
+		addToggle("Silent Stealth Guard", "silentStealthGuard")
+		addActionButton("Hit Part: " .. (config.SilentHitPart or "Head"), "Cycle Part", function(btn)
+			local idx = table.find(SILENT_HIT_PARTS, config.SilentHitPart or "Head") or 1
+			config.SilentHitPart = SILENT_HIT_PARTS[(idx % #SILENT_HIT_PARTS) + 1]
+			btn.Parent:FindFirstChildOfClass("TextLabel").Text = "Hit Part: " .. config.SilentHitPart
+			refreshInspector()
+		end)
+		addToggle("Magic Bullet", "magicBullet", function(on)
+			if on and not ensureHooksInstalled() then
+				return false
+			end
+		end)
+		addSlider("Magic Bullet Offset", "MagicBulletOffset", 0.25, 12, 2)
+		addSlider("Prediction Lead (s)", "SilentPrediction", 0, 0.5, 2)
+
+		heading("FOV & Weapon")
+		addToggle("Show FOV Circle", "showFOVCircle", function(on)
+			state.showFOVCircle = on
+			syncFovVisual()
+		end)
+		addToggle("Drag FOV Circle", "dragFOVCircle", function(on)
+			state.dragFOVCircle = on
+			syncFovVisual()
+		end)
+		addActionButton("Reset FOV Position", "Center", function()
+			fovCustomPos = nil
+			syncFovVisual()
+		end)
+		addSlider("FOV Radius", "AimbotFOV", 15, 180, 0)
+		addToggle("Curve Link", "curveLink", function(on)
+			if not on then
+				hideCurveNodes()
+			end
+		end)
+		addSlider("Curve Strength", "CurveStrength", 0, 1, 2)
+		addToggle("Rapid Fire (LMB)", "rapidFire", function(on)
 			if on then
 				lastRapidFireTick = 0
 			end
 		end)
-		addToggle("forcegtool (Auto-Equip Tool)", "forcegtool")
-		addTextInputRow("Preferred Tool Name", "PreferredToolName", "Any tool in Backpack")
-		addSlider("Rapid fire delay (0 = zero CD)", "RapidFireDelay", 0, 0.25, 3)
-		info("forcegtool auto-equips a Tool from Backpack when holding LMB with Rapid Fire enabled; delay 0 gives zero cooldown.")
+		addSlider("Rapid Fire Delay", "RapidFireDelay", 0, 0.25, 3)
+		addToggle("forcegtool", "forcegtool")
+		addTextInputRow("Preferred Tool", "PreferredToolName", "Any tool")
 	elseif name == "Visuals" then
-		heading("ESP & CAMERA")
-		addToggle("Player ESP (Highlight + Tag)", "playerESP", function(on)
+		heading("ESP & Preview")
+		addToggle("Player ESP", "playerESP", function(on)
 			state.playerESP = on
 			updateESP()
 		end)
-		addToggle("TestNPC ESP (Highlight + Tag)", "npcESP", function(on)
+		addToggle("TestNPC ESP", "npcESP", function(on)
 			state.npcESP = on
 			updateESP()
 		end)
-		addToggle("Spectate Selected / Nearest", "spectating", function(on)
+		addActionButton("Refresh ESP Preview", "Refresh", function()
+			syncEspPreviewModel()
+		end)
+		addToggle("Spectate Target", "spectating", function(on)
 			return setSpectateNearest(on)
 		end)
+
+		heading("World & Camera")
 		addToggle("Fullbright", "fullbright", function(on)
 			if on then
 				pcall(function()
@@ -2685,7 +3096,7 @@ renderPage = function(name)
 				end
 			end
 		end)
-		addToggle("Custom Field of View", "customFOV", function(on)
+		addToggle("Custom FOV", "customFOV", function(on)
 			local camera = workspace.CurrentCamera
 			if not camera then
 				return false
@@ -2695,25 +3106,26 @@ renderPage = function(name)
 			end)
 		end)
 		addSlider("Field of View", "FieldOfView", 40, 120, 0)
-		info("ESP highlights players and TestNPCs, marking any selected player target with ★.")
 	elseif name == "Bypass" then
-		heading("CLIENT ANTI-CHEAT & ADONIS SHIELD (OPT-IN)")
-		addToggle("Block Client Kick (player:Kick)", "acBlockKick", function(on)
+		heading("Client Shield")
+		addToggle("Block Kick", "acBlockKick", function(on)
 			if on and not ensureHooksInstalled() then
 				return false
 			end
 		end)
-		addToggle("Property Spoof (WalkSpeed/Jump/Noclip/FOV)", "acPropertySpoof", function(on)
+		addToggle("Property Spoof", "acPropertySpoof", function(on)
 			if on and not ensureHooksInstalled() then
 				return false
 			end
 		end)
-		addToggle("Filter AC Detection Remotes", "acFilterRemotes", function(on)
+		addToggle("Filter AC Remotes", "acFilterRemotes", function(on)
 			if on and not ensureHooksInstalled() then
 				return false
 			end
 		end)
-		addActionButton("Scan & Neutralize Adonis (Async)", "Scan GC", function(btn)
+
+		heading("GC Scan")
+		addActionButton("Scan & Neutralize GC", "Scan GC", function(btn)
 			if gcScanRunning then
 				return
 			end
@@ -2730,43 +3142,48 @@ renderPage = function(name)
 			end)
 		end)
 		info(string.format(
-			"Telemetry — Spoofed Reads: %d | Blocked Kicks: %d | Filtered Remotes: %d | GC Hooks: %d",
+			"Spoof:%d | Kicks:%d | Remotes:%d | GC:%d",
 			bypassStats.spoofedReads,
 			bypassStats.blockedKicks,
 			bypassStats.blockedRemotes,
 			bypassStats.neutralizedFuncs
 		))
 	elseif name == "Settings" then
-		heading("MENU & RUNTIME SETTINGS")
-		addSlider("Menu scale", "MenuScale", 0.85, 1.25, 2)
-		addActionButton("Toggle key: " .. config.ToggleKey.Name, "Cycle Key", function(btn)
+		heading("Interface")
+		addSlider("Menu Scale", "MenuScale", 0.85, 1.25, 2)
+		addActionButton("Toggle Key: " .. config.ToggleKey.Name, "Cycle Key", function(btn)
 			config.ToggleKey = (config.ToggleKey == Enum.KeyCode.Return) and Enum.KeyCode.Insert or Enum.KeyCode.Return
-			btn.Parent:FindFirstChildOfClass("TextLabel").Text = "Toggle key: " .. config.ToggleKey.Name
+			btn.Parent:FindFirstChildOfClass("TextLabel").Text = "Toggle Key: " .. config.ToggleKey.Name
+			if sidebarFooter then
+				sidebarFooter.Text = config.ToggleKey.Name .. " • " .. guiHostName
+			end
 		end)
-		addActionButton("Accent: " .. config.AccentPreset, "Cycle Accent", function(btn)
+		addActionButton("Accent: " .. config.AccentPreset, "Cycle", function(btn)
 			local order = { "Cobalt", "Crimson", "Emerald", "Amethyst" }
 			local idx = table.find(order, config.AccentPreset) or 1
 			config.AccentPreset = order[(idx % #order) + 1]
 			btn.Parent:FindFirstChildOfClass("TextLabel").Text = "Accent: " .. config.AccentPreset
 			applyTheme()
 		end)
-		addActionButton("Reset all active features", "Reset OFF", function()
+
+		heading("Lifecycle")
+		addActionButton("Reset Active Features", "Reset OFF", function()
 			if resetAllFeatures then
 				resetAllFeatures()
 			end
 			renderPage("Settings")
 		end)
-		addActionButton("Unload & cleanup script", "Unload", function()
+		addActionButton("Unload Script", "Unload", function()
 			if cleanupAll then
 				cleanupAll()
 			end
 		end)
 		info(string.format(
-			"Host: %s | hookmetamethod: %s | newcclosure: %s | getgc: %s",
+			"Host:%s | hook:%s | cclosure:%s | gc:%s",
 			guiHostName,
-			hasHookMetamethod and "YES" or "NO",
-			hasNewCClosure and "YES" or "NO",
-			hasGetGC and "YES" or "NO"
+			hasHookMetamethod and "Y" or "N",
+			hasNewCClosure and "Y" or "N",
+			hasGetGC and "Y" or "N"
 		))
 	end
 end
@@ -2801,6 +3218,7 @@ resetAllFeatures = function()
 	syncFovVisual()
 	state.cameraAimbot = false
 	state.silentAim = false
+	state.magicBullet = false
 	state.rapidFire = false
 	if humanoid() then
 		pcall(function()
@@ -2827,17 +3245,28 @@ end
 
 local function addNavButton(label)
 	local button = make("TextButton", {
-		Size = UDim2.new(1, 0, 0, 38),
-		BackgroundColor3 = Color3.fromRGB(18, 24, 36),
-		Text = "  " .. label,
-		TextColor3 = Color3.fromRGB(186, 198, 214),
-		TextSize = 12,
-		Font = Enum.Font.GothamSemibold,
-		TextXAlignment = Enum.TextXAlignment.Left,
+		Size = UDim2.fromOffset(0, 26),
+		AutomaticSize = Enum.AutomaticSize.X,
+		BackgroundTransparency = 1,
+		Text = label,
+		TextColor3 = Color3.fromRGB(130, 136, 150),
+		TextSize = 11,
+		Font = Enum.Font.GothamMedium,
+		AutoButtonColor = false,
 		BorderSizePixel = 0,
-	}, sidebar)
-	make("UICorner", { CornerRadius = UDim.new(0, 7) }, button)
+	}, navContainer)
+
+	local dot = make("Frame", {
+		Size = UDim2.new(1, 0, 0, 2),
+		Position = UDim2.new(0, 0, 1, -2),
+		BackgroundColor3 = accent().Primary,
+		BorderSizePixel = 0,
+		Visible = false,
+	}, button)
+	make("UICorner", { CornerRadius = UDim.new(1, 0) }, dot)
+
 	navButtons[label] = button
+	navDots[label] = dot
 	button.MouseButton1Click:Connect(function()
 		renderPage(label)
 	end)
@@ -2850,6 +3279,7 @@ addNavButton("Combat")
 addNavButton("Visuals")
 addNavButton("Bypass")
 addNavButton("Settings")
+syncEspPreviewModel()
 renderPage("Movement")
 applyTheme()
 
@@ -2895,13 +3325,16 @@ end
 
 minButton.MouseButton1Click:Connect(function()
 	minimized = not minimized
-	minButton.Text = minimized and "+" or "-"
+	minButton.Text = minimized and "+" or "—"
 	if bodyRow then
 		bodyRow.Visible = not minimized
 	end
+	if tabStrip then
+		tabStrip.Visible = not minimized
+	end
 	tweenProp(main, {
-		Size = minimized and UDim2.fromOffset(860, 56) or UDim2.fromOffset(860, 580),
-	}, 0.16)
+		Size = minimized and UDim2.fromOffset(720, 32) or UDim2.fromOffset(720, 560),
+	}, 0.14)
 end)
 
 panicButton.MouseButton1Click:Connect(function()
@@ -3071,6 +3504,13 @@ addConnection(RunService.RenderStepped:Connect(function(dt)
 	local camera = workspace.CurrentCamera
 	activeCamera = camera
 
+	if espPreviewWorldModel then
+		local previewChar = espPreviewWorldModel:FindFirstChildOfClass("Model")
+		if previewChar and previewChar.PrimaryPart then
+			previewChar:PivotTo(CFrame.new(0, 0, 0) * CFrame.Angles(0, now * 0.65, 0))
+		end
+	end
+
 	if now - lastMaintenanceTick >= 15 then
 		lastMaintenanceTick = now
 		pruneStaleTables()
@@ -3167,6 +3607,7 @@ addConnection(player.CharacterAdded:Connect(function(newCharacter)
 	destroyFly()
 	destroyVehicleFly()
 	restoreAllSeatMaxSpeeds()
+	task.defer(syncEspPreviewModel)
 
 	local hum = newCharacter:FindFirstChildOfClass("Humanoid") or newCharacter:WaitForChild("Humanoid", 5)
 	if hum and hum:IsA("Humanoid") then
@@ -3293,6 +3734,7 @@ cleanupAll = function()
 	state.dragFOVCircle = false
 	state.cameraAimbot = false
 	state.silentAim = false
+	state.magicBullet = false
 	state.rapidFire = false
 	state.acPropertySpoof = false
 	state.acBlockKick = false
@@ -3348,4 +3790,3 @@ task.delay(0.35, function()
 		refreshInspector()
 	end
 end)
-```[cite: 2]
